@@ -1,6 +1,8 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import type { CalendarInvitationEntry } from "@/api/types";
+import type { CalendarInvitationEntry, ConflictIssue, ResolutionOption } from "@/api/types";
+import { optionLabel } from "@/components/calendar/conflict-option-label";
+import { supportedOptions } from "@/pages/calendar/use-conflict-resolution";
 import type { InvitationResponses } from "@/components/calendar/use-invitation-responses";
 import { ListTriageFooterHint } from "@/components/ui/list-triage-footer";
 import { useListTriage, type ListTriageVerb } from "@/hooks/use-list-triage";
@@ -8,6 +10,7 @@ import { describeChange } from "@/pages/calendar/change-text";
 import {
   KIND_LABEL,
   needsYouCountText,
+  overlapKey,
   type NeedsYouItem,
   type NeedsYouQueue as Queue,
 } from "@/pages/calendar/needs-you-queue";
@@ -45,6 +48,15 @@ export interface NeedsYouQueueProps {
   timezone: string;
   /** The owner's account addresses were unreadable: changes may include their own edits. */
   changesMayIncludeOwn?: boolean;
+  /** The overlap issues the queue's conflict items came from: their options and digests. */
+  conflicts?: readonly ConflictIssue[];
+  /** Carry out one offered option of an overlap, bound to the digest the owner saw. */
+  onResolveConflict?: (issue: ConflictIssue, option: ResolutionOption) => void;
+  isResolvingConflict?: boolean;
+  /** What the server answered for an overlap answered this session, by `pair_id`. */
+  conflictReceipts?: ReadonlyMap<string, string>;
+  /** Told whether an overlap is selected, so the radar banner can yield digits 1-9 to it. */
+  onOverlapSelectedChange?: (selected: boolean) => void;
   onMarkChangesSeen: () => void;
   onOpenEntry: (entryId: string, kind: NeedsYouItem["kind"]) => void;
   onAcceptProposal: (proposalId: string) => void;
@@ -58,6 +70,11 @@ export function NeedsYouQueue({
   responses,
   timezone,
   changesMayIncludeOwn = false,
+  conflicts = [],
+  onResolveConflict,
+  isResolvingConflict = false,
+  conflictReceipts,
+  onOverlapSelectedChange,
   onMarkChangesSeen,
   onOpenEntry,
   onAcceptProposal,
@@ -71,6 +88,36 @@ export function NeedsYouQueue({
     () => new Map(invitations.map((entry) => [entry.entry_id, entry] as const)),
     [invitations],
   );
+
+  const conflictByItemId = useMemo(
+    () =>
+      new Map<string, ConflictIssue>(
+        conflicts
+          .filter((issue) => issue.kind === "overlap" && issue.events.length > 0)
+          .map((issue) => [`conflict:${overlapKey(issue)}`, issue] as const),
+      ),
+    [conflicts],
+  );
+
+  // What the selected overlap can be resolved with. An overlap the server bound no digest and id
+  // to, one already answered, or one being answered has no resolve keys: a key without an action
+  // is unbound, never a silent no-op.
+  const conflictBinding = useMemo(() => {
+    if (selected?.kind !== "conflict" || !onResolveConflict) return null;
+    const issue = conflictByItemId.get(selected.id);
+    if (!issue) return null;
+    const open =
+      Boolean(issue.issue_digest && issue.pair_id) &&
+      !isResolvingConflict &&
+      !(issue.pair_id && conflictReceipts?.has(issue.pair_id));
+    return open ? { issue, options: supportedOptions(issue) } : null;
+  }, [selected, onResolveConflict, conflictByItemId, isResolvingConflict, conflictReceipts]);
+  // The radar banner gives up its digits only while this queue really binds some.
+  const digitsBound = (conflictBinding?.options.length ?? 0) > 0;
+  useEffect(() => {
+    onOverlapSelectedChange?.(digitsBound);
+    return () => onOverlapSelectedChange?.(false);
+  }, [digitsBound, onOverlapSelectedChange]);
 
   const { respond, receipts } = responses;
   const verbs = useMemo<ListTriageVerb[]>(() => {
@@ -126,8 +173,37 @@ export function NeedsYouQueue({
         },
       );
     }
+    if (conflictBinding) {
+      const { issue, options } = conflictBinding;
+      // Only the verb is lowercased in the palette form; the event's own title keeps its case.
+      const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
+      const bind = (key: string, option: ResolutionOption, id: string, text: string) =>
+        list.push({
+          key,
+          description: text,
+          handler: () => onResolveConflict?.(issue, option),
+          command: { id, label: `Needs you: ${lowerFirst(text)}` },
+        });
+      options.slice(0, 9).forEach((option, index) =>
+        bind(String(index + 1), option, `needs-you-conflict-option-${index + 1}`, optionLabel(issue, option)),
+      );
+      const move = options.find((o) => o.kind === "move_block" || o.kind === "move_own");
+      if (move) bind("m", move, "needs-you-conflict-move", optionLabel(issue, move));
+      const keep = options.find((o) => o.kind === "keep_both");
+      if (keep) bind("x", keep, "needs-you-conflict-dismiss", "Dismiss (keep both)");
+    }
     return list;
-  }, [selected, invitationById, receipts, respond, onOpenEntry, onAcceptProposal, onDismissProposal]);
+  }, [
+    selected,
+    invitationById,
+    receipts,
+    respond,
+    onOpenEntry,
+    onAcceptProposal,
+    onDismissProposal,
+    conflictBinding,
+    onResolveConflict,
+  ]);
 
   const { hints } = useListTriage({
     ids,
@@ -159,11 +235,15 @@ export function NeedsYouQueue({
       ) : null}
       <ul className="mt-2 space-y-1">
         {queue.items.map((item) => {
-          const receipt = receiptText(
-            item.entryId !== null && item.kind === "invitation"
-              ? receipts.get(item.entryId)?.status
-              : undefined,
-          );
+          const conflictPair =
+            item.kind === "conflict" ? conflictByItemId.get(item.id)?.pair_id : undefined;
+          const receipt =
+            (conflictPair ? conflictReceipts?.get(conflictPair) : undefined) ??
+            receiptText(
+              item.entryId !== null && item.kind === "invitation"
+                ? receipts.get(item.entryId)?.status
+                : undefined,
+            );
           return (
             <li key={item.id}>
               <button
