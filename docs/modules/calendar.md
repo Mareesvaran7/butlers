@@ -876,3 +876,39 @@ deterministic, model-free and dark until `BUTLERS_CALENDAR_RSVP_DOCKET=1`.
 - **Outages.** A read that failed prepares and rejects nothing, an unreadable fact never matches,
   and each card that could not be parked is counted `unprepared`, so an outage is never a clean
   docket. Policies that disagree prepare nothing and are named in the run summary.
+
+## Asked for your time (time asks)
+
+When someone asks for the owner's time, the owner picks the person on the calendar page and the
+butler finds three spread slots, holds them privately and renders the reply from a template
+(bu-5ii4gj.8 S1). It never sends and never books; the owner copies the text and pastes it.
+
+- **Ledger.** `calendar_time_asks`, `calendar_time_ask_slots` and the append-only
+  `calendar_time_ask_events` (`core_391`, one set per butler schema). Counterparty is a
+  `public.entities` id; an ask states a closed set (`draft`, `offered`, `withdrawn`, ...).
+- **Slots.** `offer_slots` in `calendar/conflicts.py` picks `k` (default 3) slots from free/busy,
+  spread over distinct days where it can, after a minimum notice (18h default).
+- **Holds.** Tentative events on the Butlers subcalendar only, idempotent three ways
+  (nothing is passed to Google as an event id): placement is serialized per ask by an advisory lock
+  (a second concurrent offer is refused `in_progress`); before creating, the calendar is searched for
+  an event with the slot key `butlers_time_ask_slot=<ask>:<revision>:<n>` and a match is adopted; and an
+  applied record under the module's mutation idempotency key in `calendar_action_log` is reused. A
+  create that times out or answers 5xx leaves the slot `unknown`, not `failed`, so the retry adopts the
+  event the provider may have made; a failed lookup creates nothing. Private metadata and a 72h
+  lifetime. A draft expires 72h after creation and stops counting toward the open cap. The title reads
+  `Held · <name> (n/<offered count>)`. A hold counts as
+  busy to free/busy but is excluded from radar and day load. A partial placement leaves the ask a
+  `draft`; a retry re-reads free/busy first and answers 409 with new slots when an unplaced slot is
+  no longer free, else places only the missing holds. Nothing is offered until all are held, and an
+  offer with no slot is refused as `no_slots`.
+- **Tools.** `calendar_time_ask_preview`, `calendar_time_ask_offer` and `calendar_time_ask_withdraw`
+  (owner authority). The offer binds the slot-set digest and ask version the owner was shown; a
+  changed calendar answers `stale` with the new slots and holds nothing.
+- **Caps and refusals.** Calendar config `time_asks` (`hold_hours`, `open_cap` 6, `hold_cap` 18,
+  `min_notice_hours`). A `no_contact` or deceased counterparty, an unresolved one, or a cap is
+  refused with a typed reason.
+- **Routes.** `GET/POST /api/calendar/workspace/time-asks`, `POST .../{id}/offer` (delivery
+  `copy` only) and `POST .../{id}/withdraw`; owner session only. A failed read answers
+  `available=false`, shown as "Asks unavailable", never as "nothing waiting".
+- **Page.** A strip beside the day verdict lists open asks (held count, expiry countdown), and the
+  week/day grid draws held slots hatched as "Held for <name> n/3". `o` opens the composer.

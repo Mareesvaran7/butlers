@@ -15,8 +15,10 @@ import { CalendarAgendaView } from "@/components/calendar/CalendarAgendaView";
 import { CalendarDocketPanel } from "@/components/calendar/CalendarDocketPanel";
 import { CalendarProposalsPanel } from "@/components/calendar/CalendarProposalsPanel";
 import { CalendarQuarantinePanel } from "@/components/calendar/CalendarQuarantinePanel";
+import { CalendarTimeAsksStrip } from "@/components/calendar/CalendarTimeAsksStrip";
 import { CalendarResponsePanelView } from "@/components/calendar/CalendarResponsePanel";
 import { NeedsYouQueue } from "@/components/calendar/NeedsYouQueue";
+import { useOfferTimeAsk, useOpenTimeAsk, useTimeAsks, useWithdrawTimeAsk } from "@/hooks/use-time-asks";
 import { useInvitationResponses } from "@/components/calendar/use-invitation-responses";
 import { CalendarVerdictOpener } from "@/components/calendar/CalendarVerdictOpener";
 import { DayBriefingCard } from "@/components/calendar/DayBriefingCard";
@@ -121,6 +123,24 @@ export default function CalendarWorkspacePage() {
     defaultTimezone,
   });
 
+  const timeAsksQuery = useTimeAsks();
+  const previewTimeAsk = useOpenTimeAsk();
+  const offerTimeAsk = useOfferTimeAsk();
+  const withdrawTimeAsk = useWithdrawTimeAsk();
+  const [timeAskComposerOpen, setTimeAskComposerOpen] = useState(false);
+  // No data (loading or failed) means no hold overlays; the strip shows the degraded note.
+  const timeAskPage = timeAsksQuery.isError ? undefined : timeAsksQuery.data;
+  const timeAskItems = Array.isArray(timeAskPage?.items) ? timeAskPage.items : [];
+  const timeAskHolds = timeAskItems.flatMap((ask) =>
+    ask.slots
+      .filter((slot) => slot.hold_state === "placed")
+      .map((slot) => ({
+        key: `${ask.id}-${slot.slot_no}`,
+        label: `Held for ${ask.counterparty_name.split(" ")[0]} ${slot.slot_no}/${ask.slots.length}`,
+        start_at: slot.start_at,
+        end_at: slot.end_at,
+      })),
+  );
   const [sourcesDialogOpen, setSourcesDialogOpen] = useState(false);
   const [agendaOpen, setAgendaOpen] = useState(false);
   const { selectedEntry, searchOpen, setSearchOpen } = selection;
@@ -139,6 +159,7 @@ export default function CalendarWorkspacePage() {
     updateQuery,
     openButlerCreateDialog: () => openButlerCreateDialog(),
     openSearch: () => setSearchOpen(true),
+    openTimeAskComposer: () => setTimeAskComposerOpen(true),
   });
 
   // Scroll the time grid to the default hour when it mounts or the window moves, or to a
@@ -264,6 +285,18 @@ export default function CalendarWorkspacePage() {
         debriefsLoading={debriefsQuery.isLoading}
         debriefsError={debriefsQuery.isError || debriefsQuery.data?.debriefs_available === false}
         invitationDetailLoading={selection.invitationDetailLoading}
+      />
+
+      <CalendarTimeAsksStrip
+        page={timeAsksQuery.data}
+        isLoading={timeAsksQuery.isLoading}
+        isError={timeAsksQuery.isError}
+        timezone={defaultTimezone}
+        composerOpen={timeAskComposerOpen}
+        onComposerOpenChange={setTimeAskComposerOpen}
+        onPreview={previewTimeAsk.mutateAsync}
+        onOffer={offerTimeAsk.mutateAsync}
+        onWithdraw={withdrawTimeAsk.mutateAsync}
       />
 
       <CalendarQuarantinePanel
@@ -443,6 +476,7 @@ export default function CalendarWorkspacePage() {
             />
           }
           timeGridRef={timeGridRef}
+          holds={timeAskHolds}
           onAddButlerEvent={openButlerCreateDialog}
           onOpenDetail={selection.openDetailPanel}
           updateQuery={updateQuery}

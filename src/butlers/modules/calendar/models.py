@@ -71,6 +71,18 @@ class CalendarSyncState(BaseModel):
     last_batch_change_count: int = 0
 
 
+class CalendarTimeAskConfig(BaseModel):
+    """Limits of the time-ask ledger (``[modules.calendar.time_asks]``, bu-5ii4gj.8)."""
+
+    hold_hours: int = Field(default=72, ge=1, le=24 * 14)
+    open_cap: int = Field(default=6, ge=1, le=50)
+    hold_cap: int = Field(default=18, ge=3, le=150)
+    min_notice_hours: int = Field(default=18, ge=0, le=24 * 14)
+    #: A Butlers-calendar hold younger than this is never treated as an orphan: its ledger write
+    #: may still be in flight.
+    orphan_grace_minutes: int = Field(default=15, ge=1, le=24 * 60)
+
+
 class CalendarConfig(ToolGroupMixin, BaseModel):
     """Configuration for the Calendar module.
 
@@ -93,6 +105,7 @@ class CalendarConfig(ToolGroupMixin, BaseModel):
         default_factory=CalendarNotificationDefaults
     )
     sync: CalendarSyncConfig = Field(default_factory=CalendarSyncConfig)
+    time_asks: CalendarTimeAskConfig = Field(default_factory=CalendarTimeAskConfig)
 
     @field_validator("provider")
     @classmethod
@@ -357,6 +370,13 @@ class CalendarEvent(BaseModel):
     etag: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    #: Ids only, read from the private properties a time-ask hold carries (bu-5ii4gj.8): the ask
+    #: id and ``<ask>:<revision>:<slot>``. ``None`` on every other event.
+    time_ask_id: str | None = None
+    time_ask_slot: str | None = None
+    #: Original start and end stamped on a hold (ISO strings), to spot a moved one.
+    time_ask_start: str | None = None
+    time_ask_end: str | None = None
 
 
 class CalendarEventCreate(BaseModel):

@@ -146,6 +146,24 @@ def _extract_google_private_metadata(payload: Any) -> tuple[bool, str | None]:
     return butler_generated, butler_name
 
 
+def _extract_time_ask_ids(payload: Any) -> tuple[str | None, ...]:
+    """Ask id, slot marker and original start/end of a time-ask hold; ids and timestamps only,
+    never any other property."""
+    keys = (
+        "butlers_time_ask",
+        "butlers_time_ask_slot",
+        "butlers_time_ask_start",
+        "butlers_time_ask_end",
+    )
+    private = payload.get("private") if isinstance(payload, dict) else None
+    if not isinstance(private, dict):
+        return (None,) * len(keys)
+    return tuple(
+        value if isinstance(value, str) and value else None
+        for value in (private.get(key) for key in keys)
+    )
+
+
 def _normalize_optional_text(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -329,6 +347,10 @@ def _google_event_to_calendar_event(
         payload.get("extendedProperties")
     )
 
+    time_ask_id, time_ask_slot, time_ask_start, time_ask_end = _extract_time_ask_ids(
+        payload.get("extendedProperties")
+    )
+
     # Parse extended fields per spec section 5.1.
     event_status = _parse_google_event_status(status_raw)
     visibility = _parse_google_event_visibility(payload.get("visibility"))
@@ -371,6 +393,10 @@ def _google_event_to_calendar_event(
         etag=etag,
         created_at=created_at,
         updated_at=updated_at,
+        time_ask_id=time_ask_id,
+        time_ask_slot=time_ask_slot,
+        time_ask_start=time_ask_start,
+        time_ask_end=time_ask_end,
     )
 
 

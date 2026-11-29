@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -138,6 +141,15 @@ def _slot_matches_constraints(
     return True
 
 
+def _ceil_to_boundary(moment: datetime, minutes: int) -> datetime:
+    """The first instant at or after ``moment`` on a ``minutes`` boundary, seconds and
+    microseconds zero. The boundary is read on the UTC clock."""
+    base = moment.replace(second=0, microsecond=0)
+    if base < moment:
+        base += timedelta(minutes=1)
+    return base + timedelta(minutes=(-base.astimezone(UTC).minute) % minutes)
+
+
 def _compute_free_slots(
     *,
     search_start: datetime,
@@ -149,8 +161,12 @@ def _compute_free_slots(
     avoid_weekdays: frozenset[str] = frozenset(),
     display_timezone: str | None = None,
     limit: int = 10,
+    align_minutes: int | None = None,
 ) -> list[dict[str, str]]:
     """Turn free/busy data into ranked, duration-sized open slots.
+
+    ``align_minutes`` starts every slot on that boundary with whole seconds (each gap start, and
+    the end of each slot, is rounded up); the default tiles from the gap start as before.
 
     Subtracts ``busy`` from the search window, tiles each free gap into
     ``duration``-sized candidate slots, hard-filters them through the owner's
@@ -171,7 +187,7 @@ def _compute_free_slots(
 
     candidates: list[tuple[datetime, datetime, bool]] = []
     for gap_start, gap_end in _subtract_busy(search_start, search_end, busy):
-        cursor = gap_start
+        cursor = _ceil_to_boundary(gap_start, align_minutes) if align_minutes else gap_start
         while cursor + duration <= gap_end:
             slot_end = cursor + duration
             if not apply_prefs or scheduling_preferences.allows(cursor, slot_end):
@@ -181,7 +197,7 @@ def _compute_free_slots(
                     avoid_weekdays=avoid_weekdays,
                 )
                 candidates.append((cursor, slot_end, matches))
-            cursor = slot_end
+            cursor = _ceil_to_boundary(slot_end, align_minutes) if align_minutes else slot_end
 
     # Constraint-matching slots first, then earliest-first within each group.
     candidates.sort(key=lambda c: (0 if c[2] else 1, c[0]))
@@ -194,6 +210,83 @@ def _compute_free_slots(
         }
         for start, end, _ in candidates[:limit]
     ]
+
+
+DEFAULT_MIN_NOTICE = timedelta(hours=18)
+_PART_ORDER: tuple[str, ...] = ("morning", "afternoon", "evening")
+
+
+@dataclass(frozen=True)
+class SlotOffer:
+    """The slots chosen for one offer and the digest that binds them to their free/busy read."""
+
+    slots: list[dict[str, str]]
+    slot_set_digest: str
+
+
+def _part_of_day(hour: int) -> str:
+    for name in _PART_ORDER:
+        low, high = _PART_OF_DAY_BOUNDS[name]
+        if low <= hour < high:
+            return name
+    return "evening"  # unreachable: the bounds cover 0 to 24
+
+
+def offer_slots(
+    free: Sequence[tuple[datetime, datetime]],
+    *,
+    now: datetime,
+    k: int = 3,
+    min_notice: timedelta = DEFAULT_MIN_NOTICE,
+    display_timezone: str | None = None,
+    bucket: str = "",
+) -> SlotOffer:
+    """Pick at most ``k`` well-spread slots from already-free, duration-sized candidates.
+
+    Pure and deterministic: no provider call, no model. At most one slot per local day; days are
+    taken earliest first but skip the day right after a chosen one while a later day exists; within
+    the chosen days each slot prefers a part of the day (morning, afternoon, evening) not yet used.
+    No slot starts sooner than ``min_notice`` after ``now``. ``bucket`` names the free/busy fetch
+    the candidates came from, so the digest changes when either the slots or the read changes.
+    """
+    zone = _coerce_zoneinfo(display_timezone) if display_timezone else UTC
+    earliest = now + min_notice
+    by_day: dict[date, list[tuple[datetime, datetime]]] = {}
+    for start, end in sorted(set(free)):
+        if start < earliest:
+            continue
+        by_day.setdefault(start.astimezone(zone).date(), []).append((start, end))
+
+    days = sorted(by_day)
+    chosen_days: list[date] = []
+    for day in days:
+        if len(chosen_days) >= k:
+            break
+        if not chosen_days or (day - chosen_days[-1]).days >= 2:
+            chosen_days.append(day)
+    for day in days:
+        if len(chosen_days) >= k:
+            break
+        if day not in chosen_days:
+            chosen_days.append(day)
+
+    used_parts: set[str] = set()
+    picked: list[tuple[datetime, datetime]] = []
+    for day in sorted(chosen_days):
+        candidates = by_day[day]
+        fresh = [
+            c for c in candidates if _part_of_day(c[0].astimezone(zone).hour) not in used_parts
+        ]
+        start, end = (fresh or candidates)[0]
+        used_parts.add(_part_of_day(start.astimezone(zone).hour))
+        picked.append((start, end))
+
+    label = display_timezone or "UTC"
+    slots = [
+        {"start_at": s.isoformat(), "end_at": e.isoformat(), "timezone": label} for s, e in picked
+    ]
+    material = json.dumps({"slots": slots, "bucket": bucket}, sort_keys=True)
+    return SlotOffer(slots=slots, slot_set_digest=hashlib.sha256(material.encode()).hexdigest())
 
 
 # Only a failed read may read as "unavailable"; a coding error must surface as itself.
@@ -614,6 +707,7 @@ class ConflictsMixin:
         calendar_ids: list[str] | None = None,
         constraints: dict[str, Any] | None = None,
         limit: int = 10,
+        align_minutes: int | None = None,
     ) -> dict[str, Any]:
         """Rank open slots over a window; backs ``calendar_find_free_slots``.
 
@@ -668,6 +762,7 @@ class ConflictsMixin:
             part_of_day=part_of_day,
             avoid_weekdays=avoid_weekdays,
             limit=limit,
+            align_minutes=align_minutes,
         )
         return {
             "slots": slots,
