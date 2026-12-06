@@ -752,6 +752,17 @@ the assertion lifetime. Replay across a restart: the seen set is in memory, so
 an assertion issued before the process started is refused; D12 effect
 idempotency makes the one broker retry that costs safe.
 
+Two assumptions bound that guarantee. The process start is the ceiling of the
+domain's clock, so an assertion issued in the fraction of the start second is
+refused rather than admitted; the check compares the assertion's issue second
+(`exp` minus the lifetime, signed by the broker's clock) with the domain's start
+second, so it holds only while the broker and domain clocks agree to within about
+a second (a domain clock running behind admits a pre-start assertion; one running
+ahead refuses a fresh one, which fails closed and costs the one retry). The seen
+set is also per process, so a domain runs as a single replica: with two replicas
+an assertion could be replayed once against each. Scaling a domain out needs a
+shared claim store first.
+
 Keys come from a `version: 1` verifier keyring at
 `/run/secrets/capability_broker_assertion_verifiers`, parsed by the
 runtime-probe keyring codec (one current entry, at most one retiring). A domain
@@ -777,13 +788,42 @@ replaces the spawner-derived context:
   call with no lineage bound for its tool. The refusal is raised as a
   `ToolError`, so it reaches the broker as an MCP error result and the effect
   is recorded `failed`, never `committed`;
-- `get_approval_execution_context` (RFC 0028's executor binding) and the
-  RFC 0021 replay seam treat a lineage whose `approval_ref` covers the exact
-  tool and argument digest, in the task it was verified in, as the approval;
-  it carries no session id;
-- the domain approval gate runs such a call once instead of parking it again,
-  after checking the domain's own action is `approved`, unsettled and for this
-  goal and tool;
+- `get_approval_execution_context` (RFC 0028's executor binding), the RFC 0021
+  replay seam and the domain approval gate share one matcher,
+  `approving_lineage`: a lineage whose `approval_ref` covers the call, in the
+  task it was verified in, is the approval; it carries no session id. The
+  domain verifier matched `args_digest` against the raw wire arguments before
+  any coercion or default filling and marks the lineage `wire_verified`; for its
+  own capability that match is carried, so handlers' coerced (datetime, Enum) or
+  default-filled arguments still match. A lineage that was not wire-verified is
+  judged by re-digesting the arguments given (`covers`). The carried match binds
+  the capability and the verified task, not the exact arguments of an in-handler
+  check: only trusted handler code can ask about other arguments of the same
+  tool. A gate-wrapped tool is backstopped by the gate's claim of the stored
+  action; a tool without the gate (calendar) relies on the broker's single
+  dispatch (`begin_approved`) and on its handler judging the stored action by the
+  wire digest (`goal_stored_args_match`), never by its own default-filled
+  arguments. A goal-approved calendar mutation therefore runs when every party
+  is the owner, and otherwise raises `approval_unavailable` (recorded `failed`,
+  never parked again or reported committed);
+- the domain approval gate runs such a call once instead of parking it again.
+  It requires the domain's own action to be `approved`, unsettled, for this
+  goal and tool, and to store arguments that digest to the call's
+  `args_digest`; a mismatch claims nothing. It claims the action with one
+  conditional UPDATE that writes a `claimed` marker into `execution_result`
+  (`execution_result IS NULL ... RETURNING`), so of two racing assertions one
+  runs. A call whose approval cannot be claimed, including a second assertion
+  on a claimed ref, raises a `ToolError` (`approval_unavailable`): the broker
+  sees an error result, records the effect `failed`, and the gate never parks
+  again. The domain row is then written back as failed, so a refused call
+  leaves the action `approved` with a failed `execution_result` (stalled); a
+  second assertion can only follow a second dispatch, which the broker's
+  `begin_approved` lock prevents. A tool with a canonical preparer is never run
+  on a goal approval (the approved branch skips the preparer's frozen command);
+  it raises the same refusal and is only parked through the preparer. The
+  broker's write-back replaces the claim marker with the settled outcome; a
+  crash between claim and write-back leaves the action `approved` with the
+  marker, stalled and never re-run, and the broker effect shows `unknown`;
 - memory authority is `third_party` when exposed or third-party, `owner` for
   unexposed owner lineage and `system` for obligation and staffer lineage; an
   explicit owner-class authority, or an owner-class fact report, under exposure

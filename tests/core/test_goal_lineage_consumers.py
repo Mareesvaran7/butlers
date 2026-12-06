@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastmcp.exceptions import ToolError
 
 from butlers.core import approvals_hooks
 from butlers.core.capability_json import arguments_digest
@@ -222,6 +224,35 @@ async def test_rfc0028_executor_binding_reads_the_verified_approval():
         )
 
 
+async def test_wire_verified_approval_holds_for_coerced_and_default_filled_arguments():
+    """The middleware's raw-argument match is carried to every in-handler check (D13)."""
+    from datetime import UTC, datetime
+
+    from butlers.modules.approvals.execution_context import get_approval_execution_context
+
+    wire = {"event_id": "e1", "start_at": "2026-03-01T09:00:00Z"}
+    action = uuid.uuid4()
+    lineage = replace(
+        _lineage("calendar_update_event", wire, approval_ref=str(action)), wire_verified=True
+    )
+    coerced = {"event_id": "e1", "start_at": datetime(2026, 3, 1, 9, tzinfo=UTC), "notify": True}
+    with lineage_scope(lineage):
+        context = get_approval_execution_context(
+            tool_name="calendar_update_event", tool_args=coerced
+        )
+        assert context is not None and context.action_id == action
+        assert (
+            get_approval_execution_context(tool_name="calendar_delete_event", tool_args=coerced)
+            is None
+        )
+    # Without the carried match the same coerced arguments digest differently.
+    with lineage_scope(replace(lineage, wire_verified=False)):
+        assert (
+            get_approval_execution_context(tool_name="calendar_update_event", tool_args=coerced)
+            is None
+        )
+
+
 async def test_rfc0021_approval_replay_reads_the_verified_approval(monkeypatch):
     from butlers.modules.approvals import email_guard, park
     from butlers.modules.approvals.module import ApprovalsModule
@@ -318,7 +349,7 @@ async def _notify(message: str, entity_id: str) -> dict[str, Any]:
 async def test_gate_runs_a_verified_approved_call_once_without_parking():
     args = {"message": "hi", "entity_id": str(uuid.uuid4())}
     action = uuid.uuid4()
-    lineage = _lineage("notify", args, approval_ref=str(action))
+    lineage = replace(_lineage("notify", args, approval_ref=str(action)), wire_verified=True)
     ran: list[dict[str, Any]] = []
 
     async def notify(message: str, entity_id: str) -> dict[str, Any]:
@@ -326,7 +357,7 @@ async def test_gate_runs_a_verified_approved_call_once_without_parking():
         return {"status": "sent"}
 
     pool = MagicMock()
-    pool.fetchrow = AsyncMock(return_value={"id": action})
+    pool.fetchrow = AsyncMock(side_effect=[{"tool_args": args}, {"id": action}])
     wrapper = _gate(pool, notify)
     with (
         lineage_scope(lineage),
@@ -337,20 +368,15 @@ async def test_gate_runs_a_verified_approved_call_once_without_parking():
     ):
         assert await wrapper(**args) == {"status": "sent"}
     assert ran == [args]
-    sql, *params = pool.fetchrow.await_args.args
-    assert "status = 'approved'" in sql and params == [action, lineage.goal_id, "notify"]
+    (select, *_), (claim, *claim_params) = (c.args for c in pool.fetchrow.await_args_list)
+    assert "status = 'approved'" in select and "execution_result IS NULL RETURNING id" in claim
+    assert claim_params[1:] == [action, lineage.goal_id, "notify"]
 
-    # No matching approved action in this domain: the call is gated as usual.
+    # No matching approved action in this domain: refused, never gated again.
     pool.fetchrow = AsyncMock(return_value=None)
-    with (
-        lineage_scope(lineage),
-        patch(
-            "butlers.modules.approvals.gate.resolve_action_target_contact",
-            AsyncMock(return_value=None),
-        ),
-    ):
-        result = await _gate(pool, notify)(**args)
-    assert ran == [args] and "error" in result
+    with lineage_scope(lineage), pytest.raises(ToolError, match="approval_unavailable"):
+        await _gate(pool, notify)(**args)
+    assert ran == [args]
 
 
 async def test_exposed_writes_stamp_the_goal_lineage_pointer():

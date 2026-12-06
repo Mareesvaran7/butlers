@@ -82,6 +82,10 @@ class VerifiedLineage:
     # replan exception): unmet, it writes nothing and declines, and the broker
     # parks the call. ``None`` for every unconditional call.
     conditional: str | None = None
+    # Set only by the domain verifier, which checked ``args_digest`` against the raw wire
+    # arguments of this very call before any coercion. A consumer inside the call's own
+    # handler may rely on that match instead of re-deriving a digest from coerced kwargs.
+    wire_verified: bool = False
 
     def __post_init__(self) -> None:
         if self.principal == "goal":
@@ -105,7 +109,9 @@ class VerifiedLineage:
             raise ValueError("unknown lineage principal")
 
     @classmethod
-    def from_payload(cls, payload: dict[str, Any]) -> VerifiedLineage:
+    def from_payload(
+        cls, payload: dict[str, Any], *, wire_verified: bool = False
+    ) -> VerifiedLineage:
         effect = payload.get("effect_id")
         goal, invocation = payload["goal_id"], payload["invocation_id"]
         return cls(
@@ -121,6 +127,7 @@ class VerifiedLineage:
             approval_ref=payload.get("approval_ref"),
             principal=payload["principal"],
             conditional=payload.get("conditional"),
+            wire_verified=wire_verified,
         )
 
     def covers(self, tool_name: str, tool_args: dict[str, Any] | None) -> bool:
@@ -134,8 +141,27 @@ class VerifiedLineage:
             return False
 
     def approves(self, tool_name: str, tool_args: dict[str, Any] | None) -> bool:
-        """True when the verified ``approval_ref`` covers this exact call."""
-        return self.approval_ref is not None and self.covers(tool_name, tool_args)
+        """True when the verified ``approval_ref`` covers this exact call.
+
+        A wire-verified lineage was matched against the raw wire arguments by the
+        domain verifier, before any coercion or default filling, so for its own
+        capability that match is carried instead of re-derived: a handler's coerced
+        or default-filled arguments digest differently (a datetime, an Enum, a
+        filled default) and would park an approved effect a second time. Any other
+        lineage is judged by ``covers`` over the arguments given.
+
+        Residual: the carried match binds the capability and the verified task, not
+        the exact arguments of an in-handler check, so trusted handler code could ask
+        about different arguments of the same tool and be told yes. A gate-wrapped
+        tool is backstopped by the gate's claim of the stored action; a tool without
+        the gate (calendar) relies on the broker's single dispatch (``begin_approved``)
+        and on its handler comparing the stored action by ``goal_stored_args_match``.
+        """
+        if self.approval_ref is None or tool_args is None:
+            return False
+        if self.wire_verified:
+            return tool_name == self.capability
+        return self.covers(tool_name, tool_args)
 
 
 _current: contextvars.ContextVar[VerifiedLineage | None] = contextvars.ContextVar(
@@ -180,11 +206,15 @@ def approving_lineage(
     lineage = _current.get()
     if lineage is None or tool_name is None or not lineage.approves(tool_name, tool_args):
         return None
+    return lineage if _in_verified_task() else None
+
+
+def _in_verified_task() -> bool:
     try:
         task = asyncio.current_task()
     except RuntimeError:
-        return None
-    return lineage if task is not None and task is _verified_task.get() else None
+        return False
+    return task is not None and task is _verified_task.get()
 
 
 @contextmanager
