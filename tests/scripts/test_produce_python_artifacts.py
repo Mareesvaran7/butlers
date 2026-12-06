@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -17,6 +18,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from butlers.testing import source_guard
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/runtime_clis/produce_python_artifacts.py"
@@ -183,6 +186,26 @@ def cancellation_driver(work: Path, signum: int) -> dict:
     return result
 
 
+NAMED_BOUNDS = frozenset({"PROBE_SECONDS", "COMMAND_SECONDS", "PROFILE_SECONDS"})
+
+
+def command_deadlines(path: Path) -> tuple[int, list[int]]:
+    """Count command run() calls and the lines whose ``timeout=`` is not a named bound."""
+    runs, unnamed = 0, []
+    for _owner, call in source_guard.calls_with_owner(source_guard.parse_file(path)):
+        func = call.func
+        if not (
+            getattr(func, "attr", None) == "run"
+            and getattr(getattr(func, "value", None), "id", None) in {"self", "ops", "operations"}
+        ):
+            continue
+        runs += 1
+        for keyword in call.keywords:
+            if keyword.arg == "timeout" and getattr(keyword.value, "id", None) not in NAMED_BOUNDS:
+                unnamed.append(call.lineno)
+    return runs, unnamed
+
+
 class ProducerTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -346,6 +369,45 @@ class ProducerTests(unittest.TestCase):
         constraints = (self.work / "seed/build-constraints.txt").read_text()
         self.assertIn("hatchling==1.33.0\n", constraints)
         self.assertIn("editables==0.6\n", constraints)
+
+    def test_command_bounds_sum_the_deadlines_each_phase_actually_runs(self):
+        # The image build's own deadline is derived from these sums (bu-kiuh8v.25), so
+        # they must count every bounded command a phase really runs, at its real bound.
+        self.seed()
+        seed_runs = [
+            kwargs.get("timeout", producer.COMMAND_SECONDS) for *_, kwargs in self.ops.commands
+        ]
+        self.assertEqual(len(seed_runs), len(producer.PROFILES) + 1)
+        bounds = producer.command_bounds()
+        self.assertEqual(bounds["public-seed"], producer.PROBE_SECONDS + sum(seed_runs))
+        self.verify()
+        self.assertEqual(len(self.ops.requests), len(producer.PROFILES))
+        self.assertEqual(
+            bounds["offline-verify"],
+            producer.PROBE_SECONDS + len(self.ops.requests) * producer.PROFILE_SECONDS,
+        )
+        self.assertEqual(
+            inspect.signature(producer.Operations.run).parameters["timeout"].default,
+            producer.COMMAND_SECONDS,
+        )
+
+    def test_every_command_deadline_is_a_named_bound(self):
+        # A literal deadline on a run() call would drift from command_bounds() unseen.
+        runs, unnamed = command_deadlines(SCRIPT)
+        self.assertGreaterEqual(runs, 4)
+        self.assertEqual(unnamed, [])
+
+    def test_the_deadline_scan_flags_a_literal_timeout(self):
+        scratch = self.root / "literal.py"
+        scratch.write_text(
+            "def phase(ops, self):\n"
+            "    ops.run(['uv'], here, timeout=PROFILE_SECONDS)\n"
+            "    self.run(['uv', '--version'], here, timeout=15)\n"
+            "    ops.run(['uv'], here, timeout=OTHER_SECONDS)\n"
+        )
+        runs, unnamed = command_deadlines(scratch)
+        self.assertEqual(runs, 3)
+        self.assertEqual(len(unnamed), 2)
 
     def test_only_public_seed_primes_url_cache_and_cold_sync_stays_offline(self):
         self.seed()
