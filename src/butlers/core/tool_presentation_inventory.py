@@ -8323,7 +8323,10 @@ TOOL_PRESENTATION_INVENTORY = (
         recipient_params=RecipientParameters(
             argument_names=("target", "data"),
             undeterminable=True,
-            undeterminable_condition="always for inherited/implicit party set",
+            undeterminable_condition=(
+                "only for a communicating service (notify, tts, persistent_notification, "
+                "send_message, announce, speak); a device service names no party"
+            ),
         ),
         categories=ALL_CATEGORIES,
     ),
