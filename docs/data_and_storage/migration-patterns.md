@@ -634,6 +634,27 @@ policy and constraint. No backup exclusion or new privileged owner is needed.
 Downgrade refuses durable goals/admission history. `core_273` likewise refuses
 to discard configured admission limits. These migrations do not activate callers.
 
+A new ledger table (RLS-enabled, Switchboard, `sw_047` onward) must join the
+explicit grant model, which lives in the database (`switchboard.ledger_grant_model`,
+seeded by `sw_091`). `core_001` and `init-db.sql` re-grant TRIGGER and full DML on
+every Switchboard table, and the owner's default privileges give a new table
+TRIGGER; the model is what takes it back. In the migration that creates the table,
+after its own grants and policies:
+
+```sql
+INSERT INTO switchboard.ledger_grant_model (relation, privileges, update_columns)
+VALUES ('my_table', ARRAY['SELECT','INSERT'], ARRAY[]::text[]);  -- update_columns: column-level UPDATE
+SELECT switchboard.apply_ledger_grants();
+```
+
+Its downgrade deletes the row before dropping the table (`apply_ledger_grants`
+refuses a row naming a missing table). Give every row-level BEFORE INSERT/UPDATE
+guard on the table an AFTER ROW constraint trigger with the same function. Do not
+edit `sw_091`'s `LEDGER_GRANTS`: it is the frozen seed.
+`tests/migrations/test_sw091_ledger_privilege_fence.py` compares the live model with
+every RLS-enabled Switchboard table and fails until both hold. See
+[goal ledger: privilege fence](../architecture/goal-ledger-and-admission.md#ledger-privilege-fence-bu-m1u7zy21).
+
 ### Served identity evidence
 
 Serving evidence is additive core-owned data (`core_290`). Do not edit historical revisions or backfill serving from requested labels. Multiple schema replays must preserve the public table checks and exact data. Keep existing one aggregate partitioned ledger record; per-model usage belongs in a separate evidence table so every quota/ceiling read does not double count. A populated downgrade refuses instead of deleting serving receipts; prove refusal with planted sentinels and separate readback. Replaying bootstrap/runtime roles is required for SQL evidence; a mock and a role string are not grant/RLS proof.

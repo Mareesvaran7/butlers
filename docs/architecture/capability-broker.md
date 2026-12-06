@@ -720,6 +720,32 @@ the guard, not the table grants, because core_001 and init-db.sql replays
 re-grant own-schema DML on every table. If the record cannot be written, the
 session still gets the same refusal, and the log line is still emitted.
 
+Unauthenticated refusals are bounded (`sw_092`, bu-m1u7zy.20). Anyone who can
+reach the goal endpoint can cause one, so a partial unique index keeps at most
+one row with no goal per reason per UTC hour, and the broker inserts those rows
+with `ON CONFLICT DO NOTHING`. The store enforces the bound, so it holds across
+processes and restarts; the per-call log line still records every refusal. An
+authenticated refusal is still one row per call.
+
+Retention is an owner act. As the ledger owner (the migration login) or a
+superuser, run:
+
+```sql
+SELECT switchboard.prune_broker_refusals(interval '90 days');
+```
+
+It deletes unauthenticated refusals older than the interval (at least 30 days)
+and returns how many. The immutability trigger admits a DELETE only from a
+member of the table owner inside the transaction-local
+`switchboard.refusal_retention` sanction; UPDATE and TRUNCATE stay refused for
+everyone. The runtime role holds EXECUTE on the function (Switchboard default
+privileges and `core_001`'s re-grant), but the function's owner check refuses it
+(42501), and it still cannot UPDATE, DELETE or TRUNCATE, even with table DML
+re-granted and the sanction set by hand. Any owner session can set the sanction
+by hand, so the owner is trusted here as everywhere: the guarantee that
+authenticated refusals (goal lineage) are never pruned lives in the function's
+`WHERE goal_id IS NULL`, not in the trigger. Nothing schedules it.
+
 `GET /api/approvals/actions?goal_id=<uuid>` lists the actions one goal parked.
 Each action carries a `goal` block (goal, invocation, depth, exposure, origin),
 which is null for actions no goal parked.

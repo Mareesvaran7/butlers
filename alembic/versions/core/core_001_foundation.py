@@ -476,17 +476,11 @@ def _grant_public_schema_read_privileges(role_name: str) -> None:
         role_name=role_name,
     )
     _execute_best_effort(
-        (
-            f"GRANT {_PUBLIC_TABLE_PRIVILEGES} "
-            f"ON ALL TABLES IN SCHEMA public TO {quoted_role}"
-        ),
+        (f"GRANT {_PUBLIC_TABLE_PRIVILEGES} ON ALL TABLES IN SCHEMA public TO {quoted_role}"),
         role_name=role_name,
     )
     _execute_best_effort(
-        (
-            f"GRANT {_PUBLIC_SEQUENCE_PRIVILEGES} "
-            f"ON ALL SEQUENCES IN SCHEMA public TO {quoted_role}"
-        ),
+        (f"GRANT {_PUBLIC_SEQUENCE_PRIVILEGES} ON ALL SEQUENCES IN SCHEMA public TO {quoted_role}"),
         role_name=role_name,
     )
 
@@ -705,6 +699,29 @@ def _apply_runtime_acl() -> None:
         _apply_default_privileges(own_schema, role_name)
 
     _apply_connector_writer_role()
+    _reapply_ledger_grants()
+
+
+def _reapply_ledger_grants() -> None:
+    """Put the Switchboard goal-ledger tables back on their explicit grants (sw_091).
+
+    The blanket own-schema grant above hands the Switchboard runtime TRIGGER and full DML on
+    every ledger table whenever this revision runs for another schema. Before sw_091 exists
+    this is a no-op, so every other schema keeps exactly the grants this revision gives it.
+    Once sw_091 exists its role guard is fail-closed for every schema: while a runtime role can
+    bypass RLS or assume a ledger owner, this revision raises 42501 whichever butler runs it.
+    """
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF to_regprocedure('switchboard.apply_ledger_grants()') IS NOT NULL THEN
+                PERFORM switchboard.apply_ledger_grants();
+            END IF;
+        END
+        $$;
+        """
+    )
 
 
 def upgrade() -> None:
