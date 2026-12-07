@@ -1,4 +1,10 @@
-## ADDED Requirements
+# Calendar Changes Feed
+
+## Purpose
+
+Shows the owner what organizers changed under them. `GET /api/calendar/workspace/changes` lists each organizer-made move, cancellation or location change from the calendar revision journal with its before and after values, reads the journal only through a narrow `SECURITY DEFINER` reader, leaves out the owner's own edits, and reports an unreadable or truncated read as unknown rather than empty. The calendar page's Needs-you queue counts these items as its `changes` kind.
+
+## Requirements
 
 ### Requirement: The feed lists organizer-made changes with before and after
 
@@ -18,7 +24,7 @@ payload (a readable-to-blocked flip is never a location change). A resync revisi
 diffed against its previous revision like any other, so a burst of resyncs that changes no named field
 yields nothing. An item SHALL be returned only while the event's new start (its prior start, for a
 cancellation) is still in the future; a client-held seen cursor hides them in that browser, and
-there is no persisted dismiss until bu-5ii4gj.11.2, so items age out and do not clear. A `since` in
+there is no persisted dismiss (bu-5ii4gj.24 tracks it), so items age out and do not clear. A `since` in
 the future (client clock skew) SHALL read as now, and an age up to five minutes past the bound SHALL
 still be served.
 

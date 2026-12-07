@@ -1,4 +1,10 @@
-## ADDED Requirements
+# Home Presence Configuration
+
+## Purpose
+
+Gives the owner one owner-authenticated, dashboard-only way to set which Home Assistant entity ids the Home presence producer treats as the owner (`home:presence:owner_entities`). `GET /api/home/settings/presence/owner-entities` reads the list; `PUT` accepts exact ids already observed in `ha_entity_snapshot`, writes through a version compare-and-swap under a fixed advisory lock, fail closed on malformed or unavailable state, and record only aggregate audit fields. The generic per-butler state API and the state MCP tools remain separate paths that this contract does not govern.
+
+## Requirements
 
 ### Requirement: Owner-authenticated dashboard-only presence entity settings surface
 
