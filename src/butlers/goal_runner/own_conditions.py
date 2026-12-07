@@ -13,9 +13,9 @@ goal:
   effect X", which is never the owner, so a wake from it is exposed.
 
 Those leaves need no approval, since they read only rows this goal already owns and can wake it
-on nothing another principal controls. ``at`` and ``transition`` are refused here, before
-anything is recorded: clock and perception subscriptions are third-party evidence that wait on
-their own approval path.
+on nothing another principal controls. ``at`` and ``transition`` are clock and perception
+subscriptions: the goal schedules a follow-up, so the ledger admits them only with the owner's tap
+(``core/wait_approval``, bu-dhloi1.305 T1), and a transition names only the live owner.
 
 The grant and the registration snapshot are derived from the goal's ledger rows, never from the
 model:
@@ -33,7 +33,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from butlers.conditions import ConditionEvent, Grant, PredicateError, Snapshot
 from butlers.conditions import predicate as ast
@@ -42,7 +42,9 @@ from butlers.core.goal_labels import Label
 #: The most wakes one wait may grant its goal, and how far past admission it may run.
 MAX_WAKES = 6
 HORIZON = timedelta(days=45)
-OWN_TAGS = frozenset({"decision", "effect_settled", "owner_input", "attendee_response"})
+OWN_TAGS = frozenset(
+    {"decision", "effect_settled", "owner_input", "attendee_response", "at", "transition"}
+)
 #: Every attendee leaf also fires on a deletion: the owner removing the event is an ordinary fire
 #: that wakes one lead, never a silent end (REQ-calendar-invite-await-004, 007).
 CANCELLED = "cancelled"
@@ -147,6 +149,8 @@ class Named:
     inputs: frozenset[str]
     goals: frozenset[str]
     attendees: frozenset[str] = frozenset()
+    #: Each transition leaf's subject; None (any subject) is named as ``None``.
+    subjects: frozenset[str | None] = frozenset()
 
 
 def own_predicate(value: object) -> dict:
@@ -214,6 +218,16 @@ def named(predicate: dict) -> Named:
             for leaf in leaves
             if leaf.tag == "attendee_response"
         ),
+        subjects=frozenset(leaf.body["subject"] for leaf in leaves if leaf.tag == "transition"),
+    )
+
+
+def transition_streams(predicate: dict) -> frozenset[tuple[str, UUID | None]]:
+    """The ``(kind, subject)`` of each transition leaf: what the perception reader must read."""
+    return frozenset(
+        (leaf.body["kind"], None if leaf.body["subject"] is None else UUID(leaf.body["subject"]))
+        for leaf in ast.leaves(predicate)
+        if leaf.tag == "transition"
     )
 
 
@@ -232,6 +246,9 @@ def grant_for(
         effects=frozenset(e.id for e in effects),
         bindings=frozenset(e.id for e in effects if e.prompt),
         attendees=frozenset(a.key for a in attendees),
+        # Which subjects a goal may watch is the ledger's check (the live owner only), made
+        # before registration; the grant records what that check let through.
+        subjects=named(predicate).subjects,
     )
 
 
