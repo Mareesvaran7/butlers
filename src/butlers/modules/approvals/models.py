@@ -137,6 +137,9 @@ class PendingAction:
     goal_origin: str | None = None
     goal_exposure_cause: str | None = None
     goal_rule_possible: bool | None = None
+    # The full audience a goal calendar update reaches (existing attendees, organizer, rooms),
+    # stamped at park time by the broker (approvals_025). NULL: none recorded.
+    goal_audience: list[str] | dict[str, str] | None = None
     # Producer-chosen semantic key. ``external_mcp:<proposal_id>`` marks an
     # outside proposal, which the approve paths exempt from autonomy history,
     # promotion and rule creation (REQ-module-approvals-010). Read-side only.
@@ -173,6 +176,7 @@ class PendingAction:
                 "origin": self.goal_origin,
                 "exposure_cause": self.goal_exposure_cause,
                 "rule_possible": self.goal_rule_possible,
+                "audience": self.goal_audience,
             }
         return d
 
@@ -232,8 +236,36 @@ class PendingAction:
             goal_origin=_get("goal_origin"),
             goal_exposure_cause=_get("goal_exposure_cause"),
             goal_rule_possible=_get("goal_rule_possible"),
+            goal_audience=parse_goal_audience(_get("goal_audience")),
             deduplication_key=_get("deduplication_key"),
         )
+
+
+_AUDIENCE_MARKERS = ("unread", "too_many")
+
+
+def parse_goal_audience(value: Any) -> list[str] | dict[str, str] | None:
+    """The recorded audience: a list of addresses, an ``unavailable`` marker, or ``None``.
+
+    ``None`` is a row that recorded nothing (or one that fails the shape check). A marker records
+    why no list exists; it authorises no one.
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str)]
+    if isinstance(value, dict) and value.get("unavailable") in _AUDIENCE_MARKERS:
+        return {"unavailable": value["unavailable"]}
+    return None
+
+
+def audience_addresses(value: Any) -> list[str]:
+    """The addresses a recorded audience authorises: its list, never a marker's nothing."""
+    parsed = parse_goal_audience(value)
+    return parsed if isinstance(parsed, list) else []
 
 
 @dataclass

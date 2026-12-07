@@ -15,6 +15,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from butlers.modules.approvals.models import parse_goal_audience
+
 _ORIGIN = {
     "owner": "You started it",
     "obligation": "A standing obligation started it",
@@ -34,6 +36,24 @@ _EXPOSED_BY = {
 }
 
 
+_UNAVAILABLE = {
+    "unread": "Attendees could not be read; only the named parties can be reached",
+    "too_many": (
+        "This event has more attendees than can be listed; only the named parties can be reached"
+    ),
+}
+
+
+def _audience_value(audience: tuple[str, ...]) -> str:
+    """Every recorded address, uncapped and unfiltered: what is shown is what is authorised.
+
+    The recorder validates and bounds the list, so nothing hidden can be approved.
+    """
+    if not audience:
+        return "Nobody beyond the parties in the arguments"
+    return f"{len(audience)} on the event today: {', '.join(audience)}"
+
+
 @dataclass(frozen=True, slots=True)
 class LineageFact:
     label: str
@@ -49,6 +69,8 @@ class LineageFacts:
     exposed: bool
     exposure_cause: str | None
     rule_possible: bool | None
+    audience: tuple[str, ...] | None
+    audience_unavailable: str | None
     facts: tuple[LineageFact, ...]
 
 
@@ -80,6 +102,9 @@ def lineage_facts(source: Mapping[str, Any] | Any) -> LineageFacts | None:
     possible = _value(source, "goal_rule_possible", "rule_possible")
     possible = possible if isinstance(possible, bool) else None
     exposed = bool(exposed)
+    recorded = parse_goal_audience(_value(source, "goal_audience", "audience"))
+    audience = tuple(recorded) if isinstance(recorded, list) else None
+    unavailable = recorded["unavailable"] if isinstance(recorded, dict) else None
 
     if not exposed:
         exposed_by = "Not exposed to outside content"
@@ -101,11 +126,23 @@ def lineage_facts(source: Mapping[str, Any] | Any) -> LineageFacts | None:
         exposed=exposed,
         exposure_cause=cause,
         rule_possible=possible,
+        audience=audience,
+        audience_unavailable=unavailable,
         facts=(
             LineageFact("Goal", f"{str(goal_id)[:8]} ({'sub-task' if depth else 'lead'})"),
             LineageFact("Origin", _ORIGIN[origin]),
             LineageFact("Exposed by", exposed_by),
             LineageFact("Standing rule", rule),
+            *(
+                (LineageFact("Also reaches", _audience_value(audience)),)
+                if audience is not None
+                else ()
+            ),
+            *(
+                (LineageFact("Also reaches", _UNAVAILABLE[unavailable]),)
+                if unavailable is not None
+                else ()
+            ),
         ),
     )
 
@@ -118,6 +155,7 @@ _FIELDS = (
     "goal_origin",
     "goal_exposure_cause",
     "goal_rule_possible",
+    "goal_audience",
 )
 
 __all__ = ["LineageFact", "LineageFacts", "lineage_facts"]

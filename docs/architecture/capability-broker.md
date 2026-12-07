@@ -835,11 +835,38 @@ replaces the spawner-derived context:
   reaches: owner parties, or non-owner attendees the approved arguments name (so
   the committed invite records exactly those attendees; RFC 0038 allows a
   standing-rule approval of non-owner communication). A non-owner the call would reach without the arguments
-  naming it, such as an existing attendee of an updated event, is refused. The
+  naming it, such as an existing attendee of an updated event, is covered only
+  by the audience recorded at park time (`pending_actions.goal_audience`, below);
+  any other such party, including one added to the event since the park, is
+  refused. The
   calendar claims the approved action with the gate's atomic UPDATE
   (`goal_claim`), so a duplicate dispatch is refused without touching the first
   run's mutation record. Every refusal raises `approval_unavailable` (recorded
   `failed`, never parked again or reported committed);
+- the audience fence (bu-m1u7zy.24): parking a `calendar_update_event` call reads, from
+  the calendar's own projection (never the provider), every address the update
+  reaches (attendees, organizer, rooms) on the one calendar the call names, and
+  stamps it on the parked action as `goal_audience` (migration `approvals_025`).
+  The domain pool's role needs SELECT on `calendar_events` and `calendar_sources`.
+  Addresses are validated and normalised when recorded (a malformed one is
+  dropped, so it is never authorised), and at most 25 are recorded. The owner
+  sees every recorded address as the "Also reaches" line on both surfaces, so
+  what is shown is what is authorised. When the projection cannot say (no such
+  event, several calendars hold it, a failed read, logged) or the event has more
+  parties than fit on a card, the row records an `{"unavailable": ...}` marker
+  instead, the owner is told so, and only the named parties can be reached. It is
+  bound to the approval by the row, not by the arguments digest: the digest binds
+  the raw wire arguments, which do not include the audience. A trigger makes the
+  column write-once and refuses to record it unless the action is pending before
+  and after the update, so nothing after the owner decides can widen it. The
+  calendar party gate accepts a party that is owner, named in the approved
+  arguments, or in the recorded audience; a party the live event adds after the
+  park is refused. A standing-rule approval never reaches the recorded audience:
+  a rule judges arguments and cannot pin an attendee they do not name (owner
+  decision 9 gives non-owner communication per-event owner approval or an
+  owner-created rule), so a rule-approved update covers only the parties its
+  arguments name. This is the stricter reading, it fails closed, and it is a
+  decision point for the owner;
 - the domain approval gate runs such a call once instead of parking it again.
   It requires the domain's own action to be `approved`, unsettled, for this
   goal and tool, and to store arguments that digest to the call's
