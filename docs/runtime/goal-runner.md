@@ -602,8 +602,23 @@ the other leaves do not.
   a card that showed no envelope, or a different one, never counts; neither does a rejection.
   Wake admission returns `held` for such a fire (nothing recorded, the sweep offers it again), and
   the feed does not read the envelope at all until it is approved (`TAPPED_SQL`).
-- Nothing writes the digest yet: the card that shows the envelope and records it is the next
-  slice (T2), so until then a timer wait registers and never wakes. This is the fail-closed state.
+- Recording the tap (T2a): `OwnerDecisions.approve(..., shown_envelope=digest)` compares the digest
+  the approved card showed with the live envelope's own, under the goal lock. A different digest,
+  or one for an effect with no live wait, refuses `stale` and decides nothing; the same digest is
+  recorded on the receipt item and is the tap; none still approves the effect but records no
+  digest, so the wait stays held. A decision-set approval records no envelope digest either, so a
+  timer wait the set's effect carried stays held (fail-closed). Rearm under an unchanged digest needs no new tap; any widening is a new envelope.
+- Rejecting the effect (a single decision or an item of a decision set, one shared helper
+  `OwnerDecisionLedger.end_timer_wait`) ends the wait in the receipt's transaction: its unlaunched
+  wake intents are cancelled with reason `rejected` (sw_093 widens the vocabulary), and a goal still
+  waiting on the open envelope is woken once; the successor lead's `goal.inbox` item for that wake carries `rejected_effect_id`
+  (the effect the owner rejected; ids only) and no timer fire happened, so it replans knowing the
+  owner declined and is never stranded in `waiting`. A goal not waiting on it has the
+  envelope cancelled instead. A set decision wakes after the set is marked decided, because the new
+  lead epoch supersedes any set still open at an earlier one.
+- Not yet: the card that shows the envelope and supplies the digest, and the supersede that stales
+  an already-sent card (T2b, the domain's delivery layer). Until then nothing supplies a shown
+  digest, so a timer wait registers and never wakes. This is the fail-closed state.
 - `transition` may name only the live owner's subject; "any subject" or another entity is refused
   `resource`. It is read from the perception timeline through an injected
   `GoalRunner(timeline=...)` source (`conditions.timeline_reader`, no floor, so a late commit

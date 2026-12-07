@@ -17,8 +17,15 @@ from uuid import UUID, uuid4
 import pytest
 
 from butlers.capability_broker.contracts import Reason
+from butlers.capability_broker.owner_decisions import (
+    DecisionSetResolver,
+    OwnerContext,
+    OwnerDecisionRefused,
+    OwnerDecisions,
+)
 from butlers.conditions import ConditionEvaluator, ConditionEvent
 from butlers.conditions.sql import PostgresConditionStore, intent_from_row
+from butlers.core.decision_sets import DecisionSetLedger
 from butlers.core.goal_admission import decode_grants, encode_grants, intersect
 from butlers.core.wait_approval import envelope_digest
 from tests.capability_broker.test_broker_ledger import NOTIFY, SEND, TO_OWNER
@@ -529,3 +536,155 @@ async def test_a_receipt_for_another_effect_with_the_right_digest_is_not_the_tap
         await receipt(h, goal, other.effect_id, env["approval_digest"])
 
         assert (await h.runner.admit_wake(fire)).state == "held"
+
+
+OWNER_CTX = OwnerContext(decided_by="owner:test", via="test")
+
+
+async def receipts(h, effect: UUID):
+    return await h.w.owner.fetch(
+        "SELECT outcome, envelope_digest FROM switchboard.owner_decision_items WHERE effect_id = $1",
+        effect,
+    )
+
+
+async def test_an_approval_that_shows_the_exact_envelope_is_the_tap(broker_db_url):
+    async with harness(broker_db_url) as h:
+        goal, lead, effect = await parked(h)
+        env = await tap_wait(h, goal, lead, effect)
+        fire = await clock_fire(h, env)
+        assert (await h.runner.admit_wake(fire)).state == "held"
+
+        decided = await OwnerDecisions(h.w.broker, live=True).approve(
+            goal, effect, OWNER_CTX, shown_envelope=env["approval_digest"]
+        )
+
+        assert decided.outcome == "approved"
+        assert [tuple(r) for r in await receipts(h, effect)] == [
+            ("approved", env["approval_digest"])
+        ]
+        assert (await h.runner.admit_wake(fire)).state == "admitted"
+
+
+async def test_an_approval_of_a_card_that_showed_no_envelope_does_not_wake_the_wait(broker_db_url):
+    async with harness(broker_db_url) as h:
+        goal, lead, effect = await parked(h)
+        env = await tap_wait(h, goal, lead, effect)
+        fire = await clock_fire(h, env)
+
+        decided = await OwnerDecisions(h.w.broker, live=True).approve(goal, effect, OWNER_CTX)
+
+        assert decided.outcome == "approved"  # the call itself was approved as shown
+        assert [tuple(r) for r in await receipts(h, effect)] == [("approved", None)]
+        assert (await h.runner.admit_wake(fire)).state == "held"
+        assert (await envelope(h, goal))["state"] == "open"
+
+
+async def test_a_card_that_showed_another_envelope_is_stale_and_decides_nothing(broker_db_url):
+    async with harness(broker_db_url) as h:
+        goal, lead, effect = await parked(h)
+        env = await tap_wait(h, goal, lead, effect)
+        decisions = OwnerDecisions(h.w.broker, live=True)
+
+        with pytest.raises(OwnerDecisionRefused) as caught:
+            await decisions.approve(goal, effect, OWNER_CTX, shown_envelope="0" * 64)
+
+        assert caught.value.reason == "stale"
+        assert await receipts(h, effect) == []
+        status = await h.w.owner.fetchval(
+            "SELECT status FROM switchboard.effects WHERE id = $1", effect
+        )
+        assert status == "parked"
+        assert (await envelope(h, goal))["approval_digest"] == env["approval_digest"]
+
+
+async def test_a_shown_envelope_for_an_effect_with_no_live_wait_is_stale(broker_db_url):
+    async with harness(broker_db_url) as h:
+        goal, _, effect = await parked(h)
+        with pytest.raises(OwnerDecisionRefused) as caught:
+            await OwnerDecisions(h.w.broker, live=True).approve(
+                goal, effect, OWNER_CTX, shown_envelope="a" * 64
+            )
+        assert caught.value.reason == "stale"
+
+
+async def reject_wakes(h, goal: UUID, envelope_id: UUID, effect: UUID, lead) -> None:
+    """The owner's rejection ended the wait and woke the goal once; the lead is told why."""
+    assert await h.goal_status(goal) == "admitted"
+    assert (await envelope(h, goal))["state"] == "fired"
+    intents = await h.w.owner.fetch(
+        "SELECT state FROM switchboard.wake_intents WHERE goal_id = $1 AND envelope_id = $2",
+        goal,
+        envelope_id,
+    )
+    assert [r["state"] for r in intents] == ["pending"]
+    kind = await h.w.owner.fetchval(
+        "SELECT input_kind FROM switchboard.goal_inbox WHERE goal_id = $1 AND envelope_id = $2",
+        goal,
+        envelope_id,
+    )
+    assert kind == "condition_fire"  # the stored row is a wake's; the lead's read tells it apart
+    item = await lead_inbox(h, goal, envelope_id)
+    assert item["rejected_effect_id"] == str(effect)
+    assert set(item) <= {
+        "inbox_id",
+        "source_ref",
+        "kind",
+        "reply_effect_id",
+        "received_at",
+        "envelope_id",
+        "event_id",
+        "rejected_effect_id",
+    }  # ids only: no content
+
+
+async def lead_inbox(h, goal: UUID, envelope_id: UUID) -> dict:
+    """What the successor lead reads for the rejection wake (it launches under its own token)."""
+    await h.runner.supervise_once()  # launches the pending wake's lead
+    successor = await h.launched(2)
+    (item,) = (
+        r
+        for r in (await h.w.broker.goal_inbox(goal, successor.token))["replies"]
+        if r.get("envelope_id") == str(envelope_id)
+    )
+    return item
+
+
+async def test_rejecting_the_effect_ends_the_wait_and_wakes_the_goal(broker_db_url):
+    async with harness(broker_db_url) as h:
+        goal, lead, effect = await parked(h)
+        env = await tap_wait(h, goal, lead, effect)
+        fire = await clock_fire(h, env)
+        assert await h.goal_status(goal) == "waiting"
+
+        rejected = await OwnerDecisions(h.w.broker, live=True).reject(goal, effect, OWNER_CTX)
+
+        assert rejected.outcome == "rejected"
+        await reject_wakes(h, goal, env["id"], effect, lead)
+        # The timer fire that was already pending can no longer wake it a second time.
+        late = await h.runner.admit_wake(fire)
+        assert late.state == "not_admitted" and late.reason == "goal_not_waiting"
+
+
+async def test_a_set_rejection_ends_the_wait_the_same_way(broker_db_url):
+    async with harness(broker_db_url) as h:
+        goal, lead, effect = await parked(h)
+        args = {"entity_id": str(uuid4()), "message": "Another", "channel": "telegram"}
+        other = await h.w.broker.call(goal, lead.token, NOTIFY.identity, args)
+        async with h.w.owner.acquire() as connection, connection.transaction():
+            proposed = await DecisionSetLedger(connection).create(
+                goal, lead.invocation_id, [effect, other.effect_id], {NOTIFY.identity: False}
+            )
+        env = await tap_wait(h, goal, lead, effect)
+
+        decided = await DecisionSetResolver(OwnerDecisions(h.w.broker, live=True)).decide(
+            proposed.set_id,
+            proposed.version,
+            {item.effect_id: item.item_digest for item in proposed.items},
+            {},
+            "reject",
+            OWNER_CTX,
+        )
+
+        assert [o.status for o in decided.outcomes] == ["rejected", "rejected"]
+        await reject_wakes(h, goal, env["id"], effect, lead)
