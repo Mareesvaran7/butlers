@@ -54,8 +54,8 @@ Scope: v1-mandatory
 
 ### Requirement: An owner's own drag or delete is adopted only when they are the calendar's sole writer
 
-When a butler-owned one-off event (a scheduled task or internal reminder with no recurrence) is
-moved, retimed or deleted on Google, the module SHALL adopt the edit as an owner instruction, with a
+When a one-off native butler reminder (an internal reminder with no recurrence) is moved,
+retimed or deleted on Google, the module SHALL adopt the edit as an owner instruction, with a
 receipt and an undo, only when the owner is the sole writer of that calendar according to its
 access control list, because Google reports no editor identity. On any other calendar the edit
 SHALL NOT be adopted and the revert path of REQ-module-calendar-059 applies unchanged.
@@ -68,15 +68,19 @@ or role the module cannot classify SHALL each mean "not the sole writer". The AC
 detection time unless a read under one hour old is cached in the calendar source's metadata; a refresh
 failure SHALL discard the cache and read as unknown, and unknown SHALL never adopt.
 
-A recurring item or a member of a series SHALL never be adopted; it takes the revert path. An
-adoption SHALL write the edit to the task or reminder row (or retire the row, for a delete), write
+A recurring item or a member of a series SHALL never be adopted; it takes the revert path. A
+scheduled-task mirror SHALL never be adopted either, because the task's cron expression and
+`next_run_at` own its time: an edit to it is always reverted with a receipt that gives that reason.
+An adoption SHALL write the edit to the reminder row (or cancel the row, for a delete), write
 one receipt row that carries the hash of the ACL snapshot it relied on, propose exactly one insight
-candidate through the broker, and park one approvals card whose call is the exact inverse. The undo
-of an adopted move is bound to the etag the adoption left and declines when the event changed since.
-The undo of an adopted delete restores the row's prior terms and un-retires it, and the mirror then
-pushes a new provider copy (its provider id may differ); it is bound to the row's state after the
-adoption and declines when the row has been rescheduled or changed since. A replayed pass SHALL add
-no second receipt, candidate or card.
+candidate through the broker, and park one approvals card, whose call is `calendar_undo_owner_edit`
+for that receipt. Adoption takes Google's time even when Butlers changed the time in the same
+window: the order cannot be known, and the receipt tells the owner. The undo of an adopted move or
+delete is bound to the row's state after the adoption (start, end and status) and declines when the
+row has been rescheduled or changed since. Undoing a move patches Google back, with no new receipt.
+Undoing a delete restores the row's prior terms and un-cancels it, and the mirror then pushes a new
+provider copy (its provider id may differ). A replayed pass SHALL add no second receipt, candidate
+or card.
 
 ID: REQ-module-calendar-065
 Source: bu-5ii4gj.10 slices R-S4, gesture S2; owner decision 2026-12-08
@@ -84,8 +88,8 @@ Scope: v1-mandatory
 
 #### Scenario: A drag on a sole-writer calendar is adopted
 
-- **WHEN** a one-off butler-owned event is moved on Google and the calendar's ACL names only the owner's account as a writer
-- **THEN** the task or reminder row SHALL take the new time, one receipt row SHALL record the ACL snapshot hash, one insight candidate SHALL be proposed, one undo card SHALL be parked, and a second pass SHALL add none of them
+- **WHEN** a one-off native reminder's event is moved on Google and the calendar's ACL names only the owner's account as a writer
+- **THEN** the reminder row SHALL take the new time, one receipt row SHALL record the ACL snapshot hash, one insight candidate SHALL be proposed, one undo card SHALL be parked, and a second pass SHALL add none of them
 
 #### Scenario: A calendar anyone else can write is not adopted
 
@@ -97,6 +101,11 @@ Scope: v1-mandatory
 - **WHEN** the ACL read fails, returns 403, or the cached read is older than one hour and cannot be refreshed
 - **THEN** the edit SHALL NOT be adopted and the revert path SHALL apply
 
+#### Scenario: A scheduled task is never adopted
+
+- **WHEN** a scheduled task's mirrored event is moved or deleted on Google, on a calendar whose ACL names only the owner's account as a writer
+- **THEN** the event SHALL be restored on Google with a revert receipt that says the task's schedule owns its time, and nothing SHALL be adopted
+
 #### Scenario: A recurring item is never adopted
 
 - **WHEN** a recurring butler-owned event or one of its occurrences is edited on Google on a sole-writer calendar
@@ -104,18 +113,18 @@ Scope: v1-mandatory
 
 #### Scenario: A delete on a sole-writer calendar is adopted
 
-- **WHEN** a one-off butler-owned event is deleted on Google and the calendar's ACL names only the owner's account as a writer
-- **THEN** the task or reminder row SHALL be retired, one receipt row, one insight candidate and one undo card SHALL exist, and a second pass SHALL add none of them
+- **WHEN** a one-off native reminder's event is deleted on Google and the calendar's ACL names only the owner's account as a writer
+- **THEN** the reminder row SHALL be cancelled, one receipt row, one insight candidate and one undo card SHALL exist, and a second pass SHALL add none of them
 
 #### Scenario: Undo of an adopted move puts the earlier terms back
 
-- **WHEN** the owner approves the undo card of an adopted move and the event is still as the adoption left it (its etag is unchanged)
-- **THEN** the row SHALL return to its earlier terms and the provider copy SHALL follow; if the event changed since, the card SHALL decline and write nothing
+- **WHEN** the owner approves the undo card of an adopted move and the row is still as the adoption left it (start, end and status)
+- **THEN** the row SHALL return to its earlier terms, the provider copy SHALL be patched back, and no new receipt SHALL be written; if the row changed since, the card SHALL decline and write nothing
 
 #### Scenario: Undo of an adopted delete restores the row
 
 - **WHEN** the owner approves the undo card of an adopted delete and the row is still as the adoption left it
-- **THEN** the row SHALL be un-retired with its prior terms and the mirror SHALL push a new provider copy; if the row has been rescheduled or changed since, the card SHALL decline and write nothing
+- **THEN** the row SHALL be un-cancelled with its prior terms and the mirror SHALL push a new provider copy; if the row has been rescheduled or changed since, the card SHALL decline and write nothing
 
 ## MODIFIED Requirements
 
@@ -142,7 +151,7 @@ Scope: v1-mandatory
 - **WHEN** a user manually moves, edits or deletes a pushed butler-owned event (a scheduled task or internal reminder) directly on Google Calendar
 - **AND** the next sync cycle runs
 - **THEN** the provider sync persists the edited copy to the projection with its butler-generated metadata, like any other butler-generated event (there is no butler-generated filter)
-- **AND** the mirror pass SHALL compare the provider copy's title, start and end, or its absence or cancellation, with the terms of the task or reminder row, and on a difference SHALL either adopt the edit (REQ-module-calendar-065) or restore the butler's state on Google and write one receipt row recording what the edit was and that it was reverted
+- **AND** the mirror pass SHALL compare the provider copy's title, start and end, or its absence or cancellation, with the terms of the task or reminder row (when a push is due because the butler's own terms changed, with the view the last push sent instead, so the butler's own change is not mistaken for an edit), and on a difference SHALL either adopt the edit (REQ-module-calendar-065) or restore the butler's state on Google and write one receipt row recording what the edit was and that it was reverted
 - **AND** the projection converges on the resulting state on the following sync
 - **BECAUSE** the butler's database is authoritative for butler-owned events; Google is a mirror for them
 
