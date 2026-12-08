@@ -1059,6 +1059,7 @@ export {
 
 export type {
   CircuitBreakerAttempt,
+  CircuitBreakerResetPayload,
   CircuitBreakerResetResponse,
   CircuitBreakerStatus,
   ForcePatrolResponse,
@@ -1080,6 +1081,7 @@ export type {
   QaDismissal,
   QaDismissRequest,
   QaFindingRecord,
+  QaFunnelStats,
   QaInvestigation,
   QaInvestigationNotes,
   QaInvestigationsParams,
@@ -1092,6 +1094,7 @@ export type {
   QaPatrolsParams,
   QaPatrolSummary,
   QaPrSummary,
+  QaPublicationStatus,
   QaStats24h,
   QaSummary,
   RuntimeConfigResponse,
