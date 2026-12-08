@@ -7,11 +7,13 @@ import contextlib
 import hashlib
 import json
 import uuid
+import weakref
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from butlers.fleet_events import publish_fleet_event
 
+from . import mirror_drift
 from .constants import (
     BUTLER_GENERATED_PRIVATE_KEY,
     BUTLER_NAME_PRIVATE_KEY,
@@ -34,6 +36,9 @@ from .models import (
 )
 from .time_helpers import _cron_next_occurrence, _cron_occurrences_in_window
 
+#: Where a native reminder's last landed push is remembered (``calendar_events.metadata``).
+_REMINDER_FINGERPRINT_KEY = "mirror_fingerprint"
+_REMINDER_VIEW_KEY = "mirror_view"
 _MIRROR_BACKOFF_BASE_S = 60
 _MIRROR_BACKOFF_CAP_S = 3600
 _MIRROR_PARK_AFTER_ATTEMPTS = 8
@@ -44,6 +49,12 @@ def _mirror_fingerprint(*parts: Any) -> str:
     return hashlib.sha256(
         json.dumps([str(part) for part in parts], ensure_ascii=True).encode("utf-8")
     ).hexdigest()
+
+
+#: When each task's provider copy was last read back, per module instance (``mirror_drift``).
+_MIRROR_CHECKED_AT: weakref.WeakKeyDictionary[Any, dict[Any, datetime]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class InternalProjectionMixin:
@@ -234,7 +245,106 @@ class InternalProjectionMixin:
                 updated += 1
             elif outcome == "deleted":
                 deleted += 1
+        # Receipts of reverts the broker has not taken yet (a broker outage loses nothing).
+        await mirror_drift.announce_pending(pool, self._mirror_origin_butler())
         return pushed, updated, deleted
+
+    @staticmethod
+    async def _store_reminder_fingerprint(
+        pool: Any, reminder_id: Any, fingerprint: str, view: str
+    ) -> None:
+        """Record what the last landed push of a reminder sent (best effort: a miss re-sends)."""
+        with contextlib.suppress(Exception):
+            await pool.execute(
+                "UPDATE calendar_events SET metadata = jsonb_set(jsonb_set(metadata, "
+                "ARRAY[$1]::text[], to_jsonb($2::text), true), ARRAY[$3]::text[], "
+                "to_jsonb($4::text), true) WHERE id = $5",
+                _REMINDER_FINGERPRINT_KEY,
+                fingerprint,
+                _REMINDER_VIEW_KEY,
+                view,
+                reminder_id,
+            )
+
+    def _mirror_origin_butler(self) -> str:
+        resolver = getattr(self, "_resolve_effective_butler_name", None)
+        return str(resolver()) if callable(resolver) else "general"
+
+    async def _mirror_drift_found(
+        self,
+        provider: Any,
+        pool: Any,
+        cal_id: str,
+        *,
+        subject_id: Any,
+        kind: str,
+        provider_event_id: str,
+        title: str,
+        occ_start: datetime,
+        occ_end: datetime,
+        now: datetime,
+        stored_view: str | None = None,
+        before_push: bool = False,
+    ) -> dict[str, Any] | None:
+        """The divergence of a provider copy that was edited on Google, else ``None``.
+
+        A divergence writes one pending receipt (settled and announced only once the push that
+        restores the state succeeds). Reads at most once per ``CHECK_INTERVAL`` per subject,
+        skips occurrences long past, and an unreadable copy is never a divergence. Never raises.
+
+        ``before_push`` is the read-before-write of a push that is due because Butlers' own terms
+        changed: it ignores the throttle (the push would otherwise clobber or un-delete an owner
+        edit unseen) and compares the copy with the view the last push sent (``stored_view``).
+        """
+        if occ_end < now - mirror_drift.PAST_GRACE:
+            return None
+        checked = _MIRROR_CHECKED_AT.setdefault(self, {})
+        last = checked.get(subject_id)
+        if not before_push and last is not None and now - last < mirror_drift.CHECK_INTERVAL:
+            return None
+        checked[subject_id] = now
+        try:
+            known, remote = await mirror_drift.read_remote(provider, cal_id, provider_event_id)
+            if not known:
+                return None
+            if before_push:
+                divergence = mirror_drift.find_edit(remote, stored_view=stored_view)
+            else:
+                divergence = mirror_drift.find_divergence(
+                    remote, title=title, start=occ_start, end=occ_end
+                )
+            if divergence is None:
+                return None
+            await mirror_drift.write_receipt(
+                pool,
+                subject_id=subject_id,
+                kind=kind,
+                title=title,
+                start=occ_start,
+                end=occ_end,
+                divergence=divergence,
+            )
+        except Exception:
+            logger.warning(
+                "Calendar mirror drift check failed for %s %s", kind, subject_id, exc_info=True
+            )
+            return None
+        return divergence
+
+    async def _settle_mirror_reverts(self, pool: Any, subject_id: Any, now: datetime) -> None:
+        """After a push succeeded: its pending receipts are applied and announced. Never raises."""
+        try:
+            rows = await mirror_drift.settle(pool, subject_id)
+        except Exception:
+            logger.warning("Calendar mirror revert receipts not settled", exc_info=True)
+            return
+        for row in rows:
+            payload = row["action_payload"]
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            await mirror_drift.attempt(
+                pool, row["id"], payload, 0, self._mirror_origin_butler(), now
+            )
 
     async def _delete_mirror_copy(self, provider: Any, cal_id: str, event_id: str) -> None:
         """Delete a provider copy; a copy that is already gone (404 or 410) counts as deleted."""
@@ -321,14 +431,58 @@ class InternalProjectionMixin:
         attempt_fingerprint = _mirror_fingerprint(
             title, cron_expr, start_at, end_at, timezone, task_description, task_location
         )
-        if (
-            google_event_id is not None
-            and record.get("mirror_state") == "mirrored"
-            and record.get("mirror_fingerprint") == fingerprint
-        ):
-            return None  # the provider copy already matches; nothing to send
+        # The stored value is the terms digest and, after a colon, the digest of what the owner
+        # sees of the event (title, start, end) as the last landed push sent it.
+        stored_fingerprint, _, stored_view = str(record.get("mirror_fingerprint") or "").partition(
+            ":"
+        )
+        view = mirror_drift.view_digest(title, occ_start, occ_end)
+        linked = google_event_id is not None and record.get("mirror_state") in (
+            "mirrored",
+            "failed",
+        )
+        revert: dict[str, Any] | None = None
+        if linked and stored_fingerprint == fingerprint:
+            # Our terms are unchanged since the last push that landed, so a mirrored row would
+            # send nothing. An edit made on Google is still noticed here, receipted and put back
+            # by falling through to the push. A row whose last push failed is read back too: a
+            # transient failure must not switch the owner's edits to silent overwrites.
+            revert = await self._mirror_drift_found(
+                provider,
+                pool,
+                cal_id,
+                subject_id=task_id,
+                kind="task",
+                provider_event_id=str(google_event_id),
+                title=title,
+                occ_start=occ_start,
+                occ_end=occ_end,
+                now=now,
+                # A retry of a failed push sends unread unless read first, whatever the throttle.
+                stored_view=stored_view or None,
+                before_push=record.get("mirror_state") == "failed",
+            )
+            if revert is None and record.get("mirror_state") == "mirrored":
+                return None
         if not self._mirror_attempt_allowed(record, now, attempt_fingerprint):
             return None
+        if linked and stored_fingerprint != fingerprint:
+            # A push is due because Butlers' own terms changed: read the copy first, whatever the
+            # throttle says, so the push cannot clobber or un-delete an owner edit unseen.
+            revert = await self._mirror_drift_found(
+                provider,
+                pool,
+                cal_id,
+                subject_id=task_id,
+                kind="task",
+                provider_event_id=str(google_event_id),
+                title=title,
+                occ_start=occ_start,
+                occ_end=occ_end,
+                now=now,
+                stored_view=stored_view or None,
+                before_push=True,
+            )
 
         patch = CalendarEventUpdate(
             title=title,
@@ -337,6 +491,10 @@ class InternalProjectionMixin:
             timezone=timezone,
             description=event_description,
             location=task_location,
+            # A mirrored task always wants its event to exist. An event the owner deleted on
+            # Google keeps its id as a cancelled tombstone: only an explicit status brings it
+            # back (a create under that id is a 409), including one deleted during a backoff.
+            status=EventStatus.confirmed,
         )
         outcome = "updated"
         if google_event_id is not None:
@@ -427,12 +585,15 @@ class InternalProjectionMixin:
                 )
                 return None
 
-        if not await self._mirror_done(pool, task_id, str(google_event_id), fingerprint):
+        if not await self._mirror_done(
+            pool, task_id, str(google_event_id), f"{fingerprint}:{view}"
+        ):
             # The owner deleted the task while this pass was running: the event just written has
             # no row to find it, so remove it now.
             with contextlib.suppress(Exception):
                 await self._delete_mirror_copy(provider, cal_id, str(google_event_id))
             return None
+        await self._settle_mirror_reverts(pool, task_id, now)
         return outcome
 
     async def _push_internal_events_unlocked(self) -> None:
@@ -556,6 +717,21 @@ class InternalProjectionMixin:
                             reminder_id,
                         )
                         pushed += 1
+                        await self._store_reminder_fingerprint(
+                            pool,
+                            reminder_id,
+                            _mirror_fingerprint(
+                                title,
+                                starts_at,
+                                ends_at,
+                                timezone,
+                                description,
+                                body,
+                                location,
+                                recurrence_rule,
+                            ),
+                            mirror_drift.view_digest(title, starts_at, ends_at),
+                        )
                     except Exception as exc:
                         logger.warning(
                             "Failed to push native reminder %s to provider calendar: %s",
@@ -564,6 +740,55 @@ class InternalProjectionMixin:
                         )
                     continue
 
+                # What this row sends. While it is unchanged since the last push that landed, the
+                # provider copy is only read back (at most once per interval): sending it again
+                # every pass would overwrite an owner's edit on Google before any read saw it.
+                fingerprint = _mirror_fingerprint(
+                    title,
+                    starts_at,
+                    ends_at,
+                    timezone,
+                    description,
+                    body,
+                    location,
+                    recurrence_rule,
+                )
+                pass_now = datetime.now(UTC)
+                view = mirror_drift.view_digest(title, starts_at, ends_at)
+                revert = None
+                if metadata.get(_REMINDER_FINGERPRINT_KEY) != fingerprint:
+                    # A push is due because the reminder's own terms changed: read the copy
+                    # first, whatever the throttle says, so the push cannot clobber or un-delete
+                    # an owner edit unseen.
+                    await self._mirror_drift_found(
+                        provider,
+                        pool,
+                        cal_id,
+                        subject_id=reminder_id,
+                        kind="reminder",
+                        provider_event_id=str(provider_event_id),
+                        title=title,
+                        occ_start=starts_at,
+                        occ_end=ends_at,
+                        now=pass_now,
+                        stored_view=metadata.get(_REMINDER_VIEW_KEY),
+                        before_push=True,
+                    )
+                else:
+                    revert = await self._mirror_drift_found(
+                        provider,
+                        pool,
+                        cal_id,
+                        subject_id=reminder_id,
+                        kind="reminder",
+                        provider_event_id=str(provider_event_id),
+                        title=title,
+                        occ_start=starts_at,
+                        occ_end=ends_at,
+                        now=pass_now,
+                    )
+                    if revert is None:
+                        continue  # the provider copy already matches; nothing to send
                 try:
                     await provider.update_event(
                         calendar_id=cal_id,
@@ -578,9 +803,14 @@ class InternalProjectionMixin:
                             location=location,
                             recurrence_rule=recurrence_rule,
                             private_metadata=create_payload.private_metadata,
+                            # A mirrored reminder always wants its event to exist (a deleted
+                            # event keeps its id as a cancelled tombstone).
+                            status=EventStatus.confirmed,
                         ),
                     )
                     updated += 1
+                    await self._store_reminder_fingerprint(pool, reminder_id, fingerprint, view)
+                    await self._settle_mirror_reverts(pool, reminder_id, pass_now)
                 except CalendarRequestError as exc:
                     if exc.status_code != 404:
                         logger.warning(
@@ -611,6 +841,8 @@ class InternalProjectionMixin:
                             reminder_id,
                         )
                         pushed += 1
+                        await self._store_reminder_fingerprint(pool, reminder_id, fingerprint, view)
+                        await self._settle_mirror_reverts(pool, reminder_id, pass_now)
                     except Exception as create_exc:
                         logger.warning(
                             "Failed to recreate missing provider event for native reminder %s: %s",
