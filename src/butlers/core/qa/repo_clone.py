@@ -61,6 +61,7 @@ class ManagedRepoClone:
         self._clone_dir = clone_dir or _CLONE_DIR
         self._lock = asyncio.Lock()
         self._clone_path: Path | None = None
+        self.last_refresh_failed: bool = False
 
     @property
     def clone_path(self) -> Path | None:
@@ -167,13 +168,17 @@ class ManagedRepoClone:
         async with self._lock:
             clone = await self._ensure_cloned_unlocked()
 
-            # Unshallow if needed so worktree branches can be created
-            rc, _stdout, stderr = await _run_git(
-                "fetch", *FETCH_COMMAND_ARGS, "origin", "main", cwd=clone
-            )
+            # Unshallow shallow clones so git log trailer scans and merge-base ancestry
+            # checks see full history on origin/main (bu-ejow5p.10 Component [4]).
+            fetch_args = ["fetch", *FETCH_COMMAND_ARGS]
+            if (clone / ".git" / "shallow").is_file():
+                fetch_args.append("--unshallow")
+            fetch_args.extend(["origin", "main"])
+            rc, _stdout, stderr = await _run_git(*fetch_args, cwd=clone)
             if rc != 0:
                 error_msg = f"git fetch failed (rc={rc}): {stderr}"
                 logger.warning("Repo refresh fetch failed: %s", error_msg)
+                self.last_refresh_failed = True
                 await self._update_sync_error(error_msg)
                 # Non-fatal: continue with stale clone
                 return clone
@@ -186,9 +191,11 @@ class ManagedRepoClone:
             if rc != 0:
                 error_msg = f"git reset failed (rc={rc}): {stderr}"
                 logger.warning("Repo refresh reset failed: %s", error_msg)
+                self.last_refresh_failed = True
                 await self._update_sync_error(error_msg)
                 return clone
 
+            self.last_refresh_failed = False
             await self._mark_synced()
 
             logger.info("Repo refreshed: %s", clone)
