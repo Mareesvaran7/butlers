@@ -395,6 +395,13 @@ _BOUNDARIES: dict[str, RelationGrant] = {
         frozenset({"SELECT", "INSERT", "UPDATE"}),
         reason="DND single writer: FORCE RLS policy is the write fence; no DELETE",
     ),
+    "v_qa_handoff_packets": RelationGrant(
+        _NONE,
+        reason=(
+            "core_397: structure-only QA handoff packet view; read only by "
+            "qa_handoff_projector and owner, revoked on init-db replay"
+        ),
+    ),
 }
 
 
@@ -458,6 +465,14 @@ the replication-slot query behind the RFC 0039 D16 slot alerts. ``scripts/init-d
 therefore grants it ``CONNECT`` on that database, and nothing else, when the role exists
 (bu-y66o00.63). It holds no privilege on any ``public`` relation: its queries read
 ``pg_catalog`` views through ``pg_monitor``.
+"""
+
+QA_HANDOFF_PROJECTOR = "qa_handoff_projector"
+"""Dedicated narrow capability role for the QA handoff ConfigMap projector (bu-ejow5p.10).
+
+Not a runtime role and never in :func:`runtime_roles`. Holds ``SELECT`` solely on
+``public.v_qa_handoff_packets`` (granted by ``core_397``) and no privilege on
+``public.qa_handoffs`` or any other relation.
 """
 
 
