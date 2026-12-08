@@ -17,7 +17,7 @@ import pytest
 from butlers.modules.calendar import CalendarEvent, CalendarModule
 from butlers.modules.calendar.errors import CalendarRequestError
 from butlers.modules.calendar.internal_projection import _mirror_fingerprint
-from butlers.modules.calendar.mirror_drift import view_digest
+from butlers.modules.calendar.mirror_drift import view_snapshot
 
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
 START = NOW + timedelta(days=1)
@@ -131,7 +131,7 @@ def _event(**changes: Any) -> CalendarEvent:
 
 def _record() -> dict[str, Any]:
     fingerprint = _mirror_fingerprint("Synthetic block", START, END, "UTC", None, None)
-    fingerprint = f"{fingerprint}:{view_digest('Synthetic block', START, END)}"
+    fingerprint = f"{fingerprint}:{view_snapshot('Synthetic block', START, END)}"
     return {
         "id": TASK_ID,
         "name": "synthetic",
@@ -481,3 +481,51 @@ async def test_a_due_push_with_no_edit_on_google_writes_no_receipt() -> None:
 
 async def mod_pass(mod, provider, pool, record, at=NOW):
     return await mod._mirror_one_task(provider, pool, "cal", record, at)
+
+
+def test_a_reverted_task_move_says_the_schedule_owns_its_time() -> None:
+    from butlers.modules.calendar.mirror_drift import _line
+
+    payload = {"title": "Synthetic block", "reasons": ["moved"], "start": START.isoformat()}
+    assert "schedule owns its time" in _line({**payload, "kind": "task"})
+    assert "schedule owns its time" not in _line({**payload, "kind": "reminder"})
+
+
+def _bare_fingerprint(record: dict[str, Any]) -> dict[str, Any]:
+    """An older row: the fingerprint carries no view of the last push."""
+    return {**record, "mirror_fingerprint": record["mirror_fingerprint"].split(":")[0]}
+
+
+@pytest.mark.parametrize("state", ["failed", "mirrored"])
+async def test_a_move_is_caught_even_with_a_bare_old_fingerprint(state: str) -> None:
+    pool = _Pool()
+    provider = _Provider(
+        _event(start_at=START + timedelta(hours=2), end_at=END + timedelta(hours=2), etag='"rev2"')
+    )
+    backed_off = {**_failed_record(), "mirror_attempted_at": NOW - timedelta(hours=3)}
+    record = _bare_fingerprint({**backed_off, "mirror_state": state})
+    outcome = await _module(pool)._mirror_one_task(provider, pool, "cal", record, NOW)
+    assert outcome == "updated" and provider.updates[0].start_at == START
+    assert pool.statuses() == ["applied"]
+
+
+async def test_a_retitle_is_caught_with_a_bare_old_fingerprint_on_a_failed_row() -> None:
+    pool = _Pool()
+    provider = _Provider(_event(title="Renamed by hand", etag='"rev2"'))
+    record = _bare_fingerprint(
+        {**_failed_record(), "mirror_attempted_at": NOW - timedelta(hours=3)}
+    )
+    await _module(pool)._mirror_one_task(provider, pool, "cal", record, NOW)
+    assert provider.updates[0].title == "Synthetic block"
+    assert pool.statuses() == ["applied"]
+
+
+def test_a_deleted_task_line_says_the_schedule_owns_its_time_and_old_edited_receipts_read() -> None:
+    from butlers.modules.calendar.mirror_drift import _line
+
+    base = {"title": "Synthetic block", "start": START.isoformat()}
+    assert "schedule owns its time" in _line({**base, "kind": "task", "reasons": ["deleted"]})
+    assert "schedule owns its time" not in _line(
+        {**base, "kind": "reminder", "reasons": ["deleted"]}
+    )
+    assert "changed on Google" in _line({**base, "kind": "task", "reasons": ["edited"]})

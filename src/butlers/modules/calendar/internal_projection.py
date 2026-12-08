@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import uuid
@@ -13,7 +14,7 @@ from typing import Any
 
 from butlers.fleet_events import publish_fleet_event
 
-from . import mirror_drift
+from . import mirror_drift, owner_edit
 from .constants import (
     BUTLER_GENERATED_PRIVATE_KEY,
     BUTLER_NAME_PRIVATE_KEY,
@@ -285,6 +286,7 @@ class InternalProjectionMixin:
         now: datetime,
         stored_view: str | None = None,
         before_push: bool = False,
+        adopter: Any = None,
     ) -> dict[str, Any] | None:
         """The divergence of a provider copy that was edited on Google, else ``None``.
 
@@ -315,6 +317,8 @@ class InternalProjectionMixin:
                 )
             if divergence is None:
                 return None
+            if adopter is not None and await adopter(divergence):
+                return {**divergence, "adopted": True}
             await mirror_drift.write_receipt(
                 pool,
                 subject_id=subject_id,
@@ -330,6 +334,135 @@ class InternalProjectionMixin:
             )
             return None
         return divergence
+
+    async def _adopt_reminder_edit_for(
+        self,
+        provider: Any,
+        pool: Any,
+        cal_id: str,
+        reminder_id: Any,
+        record: dict[str, Any],
+        starts_at: datetime,
+        ends_at: datetime,
+        now: datetime,
+        divergence: dict[str, Any],
+    ) -> bool:
+        return await self._adopt_reminder_edit(
+            provider,
+            pool,
+            cal_id,
+            reminder_id=reminder_id,
+            record=record,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            divergence=divergence,
+            now=now,
+        )
+
+    async def _adopt_reminder_edit(
+        self,
+        provider: Any,
+        pool: Any,
+        cal_id: str,
+        *,
+        reminder_id: Any,
+        record: dict[str, Any],
+        starts_at: datetime,
+        ends_at: datetime,
+        divergence: dict[str, Any],
+        now: datetime,
+    ) -> bool:
+        """Follow the owner's own move or delete of a one-off reminder, when they may be believed.
+
+        True when the edit was adopted (or its adoption is mid-way and retried next pass), so the
+        caller must neither revert it nor push over it. False sends it down the revert path.
+        """
+        if not owner_edit.adoptable(divergence, recurrence_rule=record.get("recurrence_rule")):
+            return False
+        verdict = await owner_edit.sole_writer_of(pool, provider, cal_id, now)
+        if not verdict.sole_writer:
+            return False
+        title = str(record.get("title") or "Reminder")
+        deleted = "deleted" in divergence["reasons"]
+        pre_state = {
+            "title": title,
+            "start": mirror_drift.iso_seconds(starts_at),
+            "end": mirror_drift.iso_seconds(ends_at),
+            "status": str(record.get("status") or "confirmed"),
+        }
+        seen = divergence.get("seen") or {}
+        post_state = (
+            {**pre_state, "status": "cancelled"}
+            if deleted
+            else {**pre_state, "start": seen["start"], "end": seen["end"]}
+        )
+        payload = owner_edit.adoption_payload(
+            subject_id=reminder_id,
+            title=title,
+            pre_state=pre_state,
+            post_state=post_state,
+            divergence=divergence,
+            acl_hash=verdict.snapshot_hash,
+        )
+        try:
+            receipt = await owner_edit.write_adoption_receipt(
+                pool, subject_id=reminder_id, revision=divergence["revision"], payload=payload
+            )
+            if receipt is None:  # a pass that stopped half-way: finish it
+                receipt = await owner_edit.pending_receipt(
+                    pool, reminder_id, divergence["revision"]
+                )
+            if receipt is None:
+                return False
+            # Provided by the reminders mixin of the same module instance.
+            update_reminder = getattr(self, "_update_native_reminder_event", None)
+            if update_reminder is None:
+                raise RuntimeError("native reminder updates are unavailable")
+
+            async def _commit_with_row(conn: Any) -> None:
+                # In the row's own transaction, so a crash leaves either all of it or none.
+                if deleted:
+                    # The provider copy is already gone: forget its id so nothing deletes it again.
+                    await conn.execute(
+                        "UPDATE calendar_events SET metadata = metadata - $1, updated_at = now() "
+                        "WHERE id = $2",
+                        NATIVE_REMINDER_PROVIDER_EVENT_ID_KEY,
+                        reminder_id,
+                    )
+                else:
+                    # What Google shows is now what the row says: the next due push compares
+                    # against this, not against the view from before the owner's move.
+                    await conn.execute(
+                        "UPDATE calendar_events SET metadata = jsonb_set(metadata, "
+                        "ARRAY[$1]::text[], to_jsonb($2::text), true) WHERE id = $3",
+                        _REMINDER_VIEW_KEY,
+                        mirror_drift.view_snapshot(
+                            str(seen.get("title") or title),
+                            datetime.fromisoformat(seen["start"]),
+                            datetime.fromisoformat(seen["end"]),
+                        ),
+                        reminder_id,
+                    )
+                await owner_edit.mark_applied(conn, receipt)
+
+            await update_reminder(
+                reminder_id=reminder_id,
+                title=None,
+                body=None,
+                start_at=None if deleted else datetime.fromisoformat(seen["start"]),
+                end_at=None if deleted else datetime.fromisoformat(seen["end"]),
+                timezone=None,
+                until_at=None,
+                recurrence_rule=None,
+                enabled=False if deleted else None,
+                in_transaction=_commit_with_row,
+            )
+        except Exception:
+            # Neither revert nor push over an edit the owner may have made; retry next pass.
+            logger.warning("Owner edit of reminder %s not adopted yet", reminder_id, exc_info=True)
+            return True
+        await mirror_drift.attempt(pool, receipt, payload, 0, self._mirror_origin_butler(), now)
+        return True
 
     async def _settle_mirror_reverts(self, pool: Any, subject_id: Any, now: datetime) -> None:
         """After a push succeeded: its pending receipts are applied and announced. Never raises."""
@@ -436,7 +569,7 @@ class InternalProjectionMixin:
         stored_fingerprint, _, stored_view = str(record.get("mirror_fingerprint") or "").partition(
             ":"
         )
-        view = mirror_drift.view_digest(title, occ_start, occ_end)
+        view = mirror_drift.view_snapshot(title, occ_start, occ_end)
         linked = google_event_id is not None and record.get("mirror_state") in (
             "mirrored",
             "failed",
@@ -459,7 +592,9 @@ class InternalProjectionMixin:
                 occ_end=occ_end,
                 now=now,
                 # A retry of a failed push sends unread unless read first, whatever the throttle.
-                stored_view=stored_view or None,
+                # Terms are unchanged, so the copy should show them: with no readable view of the
+                # last push (a bare old fingerprint), compare with the current terms.
+                stored_view=stored_view if mirror_drift.readable_view(stored_view) else view,
                 before_push=record.get("mirror_state") == "failed",
             )
             if revert is None and record.get("mirror_state") == "mirrored":
@@ -730,7 +865,7 @@ class InternalProjectionMixin:
                                 location,
                                 recurrence_rule,
                             ),
-                            mirror_drift.view_digest(title, starts_at, ends_at),
+                            mirror_drift.view_snapshot(title, starts_at, ends_at),
                         )
                     except Exception as exc:
                         logger.warning(
@@ -754,41 +889,40 @@ class InternalProjectionMixin:
                     recurrence_rule,
                 )
                 pass_now = datetime.now(UTC)
-                view = mirror_drift.view_digest(title, starts_at, ends_at)
-                revert = None
-                if metadata.get(_REMINDER_FINGERPRINT_KEY) != fingerprint:
-                    # A push is due because the reminder's own terms changed: read the copy
-                    # first, whatever the throttle says, so the push cannot clobber or un-delete
-                    # an owner edit unseen.
-                    await self._mirror_drift_found(
+                view = mirror_drift.view_snapshot(title, starts_at, ends_at)
+                # A push is due when the reminder's own terms changed (or nothing is stored): read
+                # the copy first, whatever the throttle says, so the push cannot clobber or
+                # un-delete an owner edit unseen.
+                push_due = metadata.get(_REMINDER_FINGERPRINT_KEY) != fingerprint
+                revert = await self._mirror_drift_found(
+                    provider,
+                    pool,
+                    cal_id,
+                    subject_id=reminder_id,
+                    kind="reminder",
+                    provider_event_id=str(provider_event_id),
+                    title=title,
+                    occ_start=starts_at,
+                    occ_end=ends_at,
+                    now=pass_now,
+                    stored_view=metadata.get(_REMINDER_VIEW_KEY) if push_due else None,
+                    before_push=push_due,
+                    adopter=functools.partial(
+                        self._adopt_reminder_edit_for,
                         provider,
                         pool,
                         cal_id,
-                        subject_id=reminder_id,
-                        kind="reminder",
-                        provider_event_id=str(provider_event_id),
-                        title=title,
-                        occ_start=starts_at,
-                        occ_end=ends_at,
-                        now=pass_now,
-                        stored_view=metadata.get(_REMINDER_VIEW_KEY),
-                        before_push=True,
-                    )
-                else:
-                    revert = await self._mirror_drift_found(
-                        provider,
-                        pool,
-                        cal_id,
-                        subject_id=reminder_id,
-                        kind="reminder",
-                        provider_event_id=str(provider_event_id),
-                        title=title,
-                        occ_start=starts_at,
-                        occ_end=ends_at,
-                        now=pass_now,
-                    )
-                    if revert is None:
-                        continue  # the provider copy already matches; nothing to send
+                        reminder_id,
+                        record,
+                        starts_at,
+                        ends_at,
+                        pass_now,
+                    ),
+                )
+                if revert is not None and revert.get("adopted"):
+                    continue  # the owner's edit stands: nothing is pushed over it
+                if revert is None and not push_due:
+                    continue  # the provider copy already matches; nothing to send
                 try:
                     await provider.update_event(
                         calendar_id=cal_id,
