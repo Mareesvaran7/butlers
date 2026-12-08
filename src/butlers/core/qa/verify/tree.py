@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Final
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from butlers.core.git_env import isolated_git_env
 from butlers.core.qa.notes import is_test_module_path
@@ -94,12 +95,88 @@ def is_infra_file(path: str) -> bool:
     return False
 
 
+#: Env var carrying an explicit loopback-only ephemeral scratch Postgres DSN for
+#: the QA verifier and isolated investigator pods (bu-ejow5p.24). Kept outside
+#: ``_BLOCKED_VERIFIER_PREFIXES`` so sanitized verifier env assertions hold.
+QA_EPHEMERAL_PG_DSN_ENV: Final[str] = "QA_EPHEMERAL_PG_DSN"
+
+_LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_POSTGRES_PORT: Final[int] = 5432
+
+
+def validate_ephemeral_pg_dsn(raw: str) -> str:
+    """Validate and canonically reconstruct a loopback-only PostgreSQL DSN.
+
+    Rejects control characters (before stripping), URI fragments (``#``, which
+    libpq parses differently from RFC 3986 ``urlsplit``), non-loopback hosts,
+    invalid ports, missing usernames, and any query parameter other than
+    ``sslmode=disable``. Returns a canonical URL rebuilt strictly from the
+    validated components so no unparsed suffix can reach libpq.
+    """
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError("ephemeral Postgres DSN must not contain control characters")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("ephemeral Postgres DSN must be non-empty printable text")
+    if "#" in cleaned:
+        raise ValueError("ephemeral Postgres DSN must not contain a URI fragment")
+    parsed = urlsplit(cleaned)
+    if parsed.fragment:
+        raise ValueError("ephemeral Postgres DSN must not contain a URI fragment")
+    if parsed.scheme.lower() not in {"postgresql", "postgres"}:
+        raise ValueError("ephemeral Postgres DSN must use postgresql:// or postgres://")
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            "ephemeral Postgres DSN must target a loopback host (127.0.0.1, localhost, or ::1)"
+        )
+    try:
+        port = parsed.port if parsed.port is not None else _DEFAULT_POSTGRES_PORT
+    except ValueError as exc:
+        raise ValueError("ephemeral Postgres DSN has an invalid port") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError("ephemeral Postgres DSN port must be between 1 and 65535")
+    if not parsed.username:
+        raise ValueError("ephemeral Postgres DSN must include a username")
+
+    sslmode_disable = False
+    if "?" in cleaned or parsed.query:
+        params = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=False)
+        if not params:
+            raise ValueError("ephemeral Postgres DSN has an empty or malformed query string")
+        for key, value in params:
+            if key.lower() != "sslmode" or value.lower() != "disable":
+                raise ValueError(
+                    f"ephemeral Postgres DSN forbids query parameter {key!r} "
+                    "(only sslmode=disable is permitted)"
+                )
+        sslmode_disable = True
+
+    raw_db = parsed.path.lstrip("/")
+    if "/" in raw_db:
+        raise ValueError("ephemeral Postgres DSN database path must be a single segment")
+    dbname = unquote(raw_db) or "postgres"
+
+    formatted_host = f"[{host}]" if ":" in host else host
+    user_enc = quote(unquote(parsed.username), safe="")
+    pw_enc = quote(unquote(parsed.password), safe="") if parsed.password is not None else ""
+    db_enc = quote(dbname, safe="")
+    canonical = f"postgresql://{user_enc}:{pw_enc}@{formatted_host}:{port}/{db_enc}"
+    return f"{canonical}?sslmode=disable" if sslmode_disable else canonical
+
+
 def build_verifier_env(
     tree_dir: Path,
     *,
     base_env: Mapping[str, str] | None = None,
+    ephemeral_pg_dsn: str | None = None,
 ) -> dict[str, str]:
-    """Build sanitized verifier env from ``build_agent_env`` with ``PYTHONPATH`` pinned."""
+    """Build sanitized verifier env from ``build_agent_env`` with ``PYTHONPATH`` pinned.
+
+    Ambient ``QA_EPHEMERAL_PG_DSN`` values in *base_env* are stripped along with
+    every blocked prefix. The ephemeral scratch DSN is injected ONLY when
+    explicitly passed via *ephemeral_pg_dsn* and validated as loopback-only.
+    """
     if base_env is None:
         from butlers.core.qa.dispatch import build_agent_env
 
@@ -109,8 +186,13 @@ def build_verifier_env(
 
     for key in list(env):
         upper = key.upper()
-        if upper == "GH_TOKEN" or upper.startswith(_BLOCKED_VERIFIER_PREFIXES):
+        if upper in {"GH_TOKEN", QA_EPHEMERAL_PG_DSN_ENV} or upper.startswith(
+            _BLOCKED_VERIFIER_PREFIXES
+        ):
             del env[key]
+
+    if ephemeral_pg_dsn is not None and ephemeral_pg_dsn.strip():
+        env[QA_EPHEMERAL_PG_DSN_ENV] = validate_ephemeral_pg_dsn(ephemeral_pg_dsn)
 
     src_dir = tree_dir / "src"
     pythonpath_parts = [str(src_dir), str(tree_dir)] if src_dir.is_dir() else [str(tree_dir)]
