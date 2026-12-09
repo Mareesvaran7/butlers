@@ -1,6 +1,12 @@
-"""Closed already-applied JSON and the shared owner/request transition."""
+"""Closed already-applied JSON and the shared owner/request transition.
+
+REQ-public-mcp-projection-003: the rebuild and narrowing decision, the deterministic file, and
+(REQ-public-mcp-proposals-003) that the rendered program admits no trigger on the inbox but the
+cap, so a proposal wakes nothing.
+"""
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -279,3 +285,50 @@ def test_episode_search_columns_are_declared_once_for_the_view_the_index_and_the
         assert column.expression not in narrow_program
         assert f'DROP INDEX IF EXISTS "chronicler"."{column.index}";' in narrow_program
         assert f'"{column.index}" ON' not in narrow_program
+
+
+def test_an_inbox_row_can_cause_no_effect_beyond_its_cap():
+    """REQ-public-mcp-proposals-003: nothing on the projection reacts to an inbox insert.
+
+    The rendered program creates exactly one trigger on the inbox (the cap, which only counts and
+    refuses), its function body signals nothing, and its guard refuses any other trigger or
+    function in the projection database, so no listener, job or session can be hung on a row.
+    """
+    program = render_owner_program(load_manifest())
+    assert program.count("CREATE TRIGGER") == 1
+    assert "CREATE TRIGGER mcp_inbox_cap BEFORE INSERT ON mcp_inbox.proposals" in program
+    cap = program[
+        program.index("CREATE OR REPLACE FUNCTION mcp_inbox.cap_proposals()") : program.index(
+            "$cap$;"
+        )
+    ]
+    assert "RAISE EXCEPTION 'public MCP inbox full'" in cap
+    for effect in ("pg_notify", "NOTIFY", "LISTEN", "INSERT", "UPDATE", "DELETE", "dblink"):
+        assert effect not in cap
+    assert "pg_notify" not in program
+    assert "foreign projection trigger refused" in program
+    assert "foreign projection function refused" in program
+
+
+def test_the_owner_step_demands_a_finite_wal_cap_before_it_creates_the_slot():
+    """REQ-public-mcp-projection-011: the cap is checked on the primary before any slot exists."""
+    program = render_owner_program(load_manifest())
+    guard = program.index("public MCP finite slot WAL cap required")
+    assert "pg_size_bytes(current_setting('max_slot_wal_keep_size'))>0" in program
+    assert guard < program.index("pg_create_logical_replication_slot")
+    assert guard < program.index("CREATE SUBSCRIPTION")
+
+
+def test_the_subscription_can_only_name_the_instance_socket():
+    """REQ-public-mcp-projection-008: a restored subscription replicates from its own instance.
+
+    Every conninfo the program creates is the one socket form, and an existing subscription with
+    any other conninfo is refused, so no restored copy can reach a live primary.
+    """
+    program = render_owner_program(load_manifest())
+    pinned = "host=/controller/run dbname=butlers user=butlers_projection_publisher"
+    assert re.findall(r"CONNECTION\s+'([^']*)'", program) == [pinned]
+    assert f"subconninfo<>'{pinned}'" in program
+    assert "existing subscription identity/options refused" in program
+    for token in ("hostaddr", "port=", "sslmode"):
+        assert token not in program

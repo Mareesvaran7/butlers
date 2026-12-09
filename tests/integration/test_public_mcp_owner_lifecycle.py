@@ -3,6 +3,31 @@
 One genuine topology amortizes full nine-schema migration. Every case restores
 its own state; these tests never replace the renderer, publication, peer path,
 apply worker, source migrations or owning source triggers with stand-ins.
+
+Requirement coverage, by test:
+
+- REQ-public-mcp-projection-003: ``test_actual_full_copy_catalog_views_freshness_and_noop`` (the
+  subscription, the initial copy and the rerun no-op), the interruption, journal and teardown
+  cases (a rebuild leaves no slot, a stopped run resumes).
+- REQ-public-mcp-projection-008: ``test_actual_tcp_principals_and_no_credential_guards`` and
+  ``test_primary_isolation_grants_stats_connection_limit_and_credential_custody``; the rebuild
+  from scratch is the missing-slot case. The "restored cluster" scenario is
+  ``test_a_subscription_that_leaves_the_instance_socket_is_refused`` (the conninfo is the
+  instance's own socket and any other is refused); the logical restore-drill path is bounded
+  by ``tests/scripts/test_public_mcp_restore_scope.py``.
+- REQ-database-security-016: ``test_actual_tcp_principals_and_no_credential_guards`` (local peer
+  login only, TCP refused, no publisher credential, no member) and
+  ``test_primary_isolation_grants_stats_connection_limit_and_credential_custody``.
+- REQ-public-mcp-projection-009: ``test_real_privileges_inbox_cap_and_definer_search_path``.
+- REQ-public-mcp-projection-010: ``test_actual_full_copy_catalog_views_freshness_and_noop``
+  (``mcp_read.replication_as_of()`` reads the subscription) and the privileges case.
+- REQ-public-mcp-projection-011:
+  ``test_a_slot_lost_to_the_wal_cap_costs_only_the_projection_and_a_rerun_rebuilds`` (a lost slot,
+  primary writes continue, the rerun rebuilds) and
+  ``test_missing_slot_rebuilds_stale_data_and_invalid_slot_refuses``.
+- REQ-public-mcp-projection-012: ``test_filtered_families_propagate_real_iud_with_healthy_neighbors``,
+  ``test_hiding_an_entity_hides_its_facts_edges_and_counts_until_it_returns`` and
+  ``test_canaries_in_excluded_sources_are_absent_after_a_full_sync``.
 """
 
 from __future__ import annotations
@@ -1671,6 +1696,156 @@ def test_missing_slot_rebuilds_stale_data_and_invalid_slot_refuses(copied, fault
             finally:
                 unrelated.close()
         _apply(topology, projection, manifest)
+
+
+def test_a_slot_lost_to_the_wal_cap_costs_only_the_projection_and_a_rerun_rebuilds(copied):
+    """REQ-public-mcp-projection-011: the cap invalidates the slot, the primary is unaffected.
+
+    The topology starts the primary with ``max_slot_wal_keep_size=256MB``. With the subscription
+    stopped, WAL churn past that cap and a checkpoint take the slot to ``wal_status='lost'``. The
+    primary keeps accepting writes, the projection stops advancing while its public reader still
+    answers, and the next owner-step run (the recovery) rebuilds from a fresh copy.
+    """
+    topology, projection, manifest = copied
+    reader = topology.reader_engine("mcp_public_ro")
+    marker = uuid.uuid4()
+    try:
+        # Read while the subscription is live: a stopped one reports no latest end time.
+        as_of = _wait(lambda: _scalar(reader, "SELECT mcp_read.replication_as_of()"))
+        assert as_of is not None
+        with projection.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.exec_driver_sql("ALTER SUBSCRIPTION butlers_public_sub DISABLE")
+        _wait(
+            lambda: _scalar(
+                topology.admin,
+                "SELECT active_pid IS NULL FROM pg_replication_slots "
+                "WHERE slot_name='butlers_public_sub'",
+            )
+        )
+
+        def lost():
+            # Non-transactional logical messages write WAL directly: no table, no row.
+            with topology.admin.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                conn.exec_driver_sql(
+                    "SELECT count(pg_logical_emit_message(false, 'churn', repeat('x', 1000000))) "
+                    "FROM generate_series(1, 300)"
+                )
+                conn.exec_driver_sql("SELECT pg_switch_wal()")
+                conn.exec_driver_sql("CHECKPOINT")
+                conn.exec_driver_sql("CHECKPOINT")
+                return conn.execute(
+                    text(
+                        "SELECT wal_status='lost' FROM pg_replication_slots "
+                        "WHERE slot_name='butlers_public_sub'"
+                    )
+                ).scalar_one()
+
+        _wait(lost, seconds=240, message="the WAL cap never invalidated the slot")
+        # The primary keeps accepting writes with the slot lost.
+        with topology.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO finance.accounts(id,institution,type,currency,name) "
+                    "VALUES (:id,'Synthetic lost slot','checking','USD','written after loss')"
+                ),
+                {"id": marker},
+            )
+        assert (
+            _scalar(
+                topology.engine,
+                "SELECT count(*) FROM finance.accounts WHERE id=:id",
+                {"id": marker},
+            )
+            == 1
+        )
+        # The projection is frozen, not broken: its reader answers and its freshness stands still.
+        frozen = _scalar(reader, "SELECT mcp_read.replication_as_of()")
+        assert frozen is None or frozen <= as_of
+        assert (
+            _scalar(
+                projection, "SELECT count(*) FROM finance.accounts WHERE id=:id", {"id": marker}
+            )
+            == 0
+        )
+        # Recovery is a rebuild: the same owner step, no manual repair.
+        _run(topology, render_owner_program(manifest))
+        _wait(lambda: _ready(projection, manifest.digest))
+        assert (
+            _scalar(
+                projection, "SELECT count(*) FROM finance.accounts WHERE id=:id", {"id": marker}
+            )
+            == 1
+        )
+        assert _scalar(
+            topology.admin,
+            "SELECT wal_status<>'lost' AND plugin='pgoutput' FROM pg_replication_slots "
+            "WHERE slot_name='butlers_public_sub'",
+        )
+    finally:
+        reader.dispose()
+        with topology.engine.begin() as conn:
+            conn.execute(text("DELETE FROM finance.accounts WHERE id=:id"), {"id": marker})
+        _apply(topology, projection, manifest)
+
+
+def test_a_subscription_that_leaves_the_instance_socket_is_refused(copied):
+    """REQ-public-mcp-projection-008: the subscription connects only through its own socket.
+
+    A restored copy keeps this conninfo, so it replicates from the restored instance and never
+    from a live primary. A conninfo that names a host or port is refused before any change.
+    """
+    topology, projection, manifest = copied
+    pinned = "host=/controller/run dbname=butlers user=butlers_projection_publisher"
+    assert (
+        _scalar(
+            projection,
+            "SELECT subconninfo FROM pg_subscription WHERE subname='butlers_public_sub' "
+            "AND subdbid=(SELECT oid FROM pg_database WHERE datname=current_database())",
+        )
+        == pinned
+    )
+    before = _scalar(projection, "SELECT applied_at FROM mcp_local.manifest_applied")
+    foreign = "host=/nonexistent-socket dbname=butlers user=butlers_projection_publisher"
+
+    def alter(statement):
+        with projection.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.exec_driver_sql(statement)
+
+    try:
+        # Stop the workers first: a live worker would retry the foreign conninfo and never drain.
+        alter("ALTER SUBSCRIPTION butlers_public_sub DISABLE")
+        _wait(
+            lambda: (
+                _scalar(
+                    projection,
+                    "SELECT count(*) FROM pg_stat_subscription WHERE "
+                    "subname='butlers_public_sub' AND pid IS NOT NULL",
+                )
+                == 0
+            ),
+            message="the subscription workers did not stop",
+        )
+        alter(f"ALTER SUBSCRIPTION butlers_public_sub CONNECTION '{foreign}'")
+        refused = _run(topology, render_owner_program(manifest), success=False)
+        assert b"existing subscription identity/options refused" in refused.output
+        assert _scalar(projection, "SELECT applied_at FROM mcp_local.manifest_applied") == before
+    finally:
+        # Always leave the subscription enabled on the pinned conninfo.
+        alter(f"ALTER SUBSCRIPTION butlers_public_sub CONNECTION '{pinned}'")
+        alter("ALTER SUBSCRIPTION butlers_public_sub ENABLE")
+        # Later tests must not inherit a restarting apply worker or its lag.
+        _wait(
+            lambda: (
+                _scalar(
+                    projection,
+                    "SELECT count(*) FROM pg_stat_subscription WHERE subname='butlers_public_sub' "
+                    "AND relid IS NULL AND pid IS NOT NULL",
+                )
+                == 1
+            ),
+            message="the apply worker did not return after the conninfo was restored",
+        )
+        _wait(lambda: _ready(projection, manifest.digest))
 
 
 @pytest.mark.parametrize(
