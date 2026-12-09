@@ -3527,7 +3527,11 @@ async def _dashboard_owner_delivery_card(pool: Any, action_id: UUID) -> OwnerDel
     Dark until ``public.owner_delivery_rollout`` is on. Fails closed to ``None``: the
     dossier then keeps its displayed-call decision path, which still closes the subject.
     """
-    from butlers.modules.approvals.owner_delivery_bridge import present_on_dashboard
+    from butlers.core.wait_approval import render_envelope_fact
+    from butlers.modules.approvals.owner_delivery_bridge import (
+        dashboard_envelope_fact,
+        present_on_dashboard,
+    )
 
     try:
         async with pool.acquire() as conn, conn.transaction():
@@ -3539,6 +3543,7 @@ async def _dashboard_owner_delivery_card(pool: Any, action_id: UUID) -> OwnerDel
             if locked is None:
                 return None
             presentation = await present_on_dashboard(conn, locked)
+            fact = dashboard_envelope_fact(locked)
     except Exception as exc:  # token material never reaches logs
         logger.warning("owner-delivery dashboard presentation unavailable (%s)", type(exc).__name__)
         return None
@@ -3549,6 +3554,8 @@ async def _dashboard_owner_delivery_card(pool: Any, action_id: UUID) -> OwnerDel
         generation=presentation.generation,
         approve_token=presentation.tokens["approve"],
         reject_token=presentation.tokens["reject"],
+        envelope=None if fact is None else render_envelope_fact(fact),
+        envelope_digest=None if fact is None else fact["approval_digest"],
     )
 
 
@@ -3834,6 +3841,11 @@ async def _redeem_owner_delivery(
     return result
 
 
+def _echoed_envelope(recorded: str | None, echoed: str | None) -> str | None:
+    """The recorded digest, only when the client echoed exactly it; else none (wait stays held)."""
+    return recorded if recorded is not None and echoed == recorded else None
+
+
 def _goal_decision_placeholder(verb: str, expected: str, action_id: UUID) -> dict[str, Any]:
     """The redeem's ``decide`` for a goal effect: check the verb; the decision is recorded last."""
     if verb != expected:
@@ -3886,6 +3898,7 @@ async def approve_owning_action(
     owner_delivery_token: str | None = None,
     owner_delivery_surface: owner_delivery.Surface | None = None,
     owner_decisions: Any = None,
+    echoed_envelope: str | None = None,
 ) -> ApiResponse[ApprovalAction]:
     """Shared verified decision/audit/dispatch on an already selected owner.
 
@@ -3894,7 +3907,9 @@ async def approve_owning_action(
     ``owner_delivery_token`` (bu-dhloi1.13) redeems one single-use card token in the
     same transaction as the decision: a refused, stale or replayed token decides and
     dispatches nothing. A goal effect's token decides through ``owner_decisions``
-    (bu-dhloi1.305.3) when that path is live, and as before otherwise.
+    (bu-dhloi1.305.3) when that path is live, and as before otherwise. The timer-wait envelope it
+    passes as shown is the digest its presentation recorded, and only when the client echoed that
+    same digest: an absent or different echo passes none, so the wait stays held (bu-dhloi1.305.2).
     """
     action_id = str(parsed_id)
     goal_decision: GoalEffectDecision | None = None
@@ -3978,6 +3993,11 @@ async def approve_owning_action(
                     action_row["goal_id"],
                     parsed_id,
                     OwnerContext(actor_id, owner_delivery_surface or "dashboard"),
+                    # What the token's own card showed, counted only if the client rendered it too.
+                    shown_envelope=_echoed_envelope(
+                        await owner_delivery.shown_envelope_of(conn, owner_delivery_token),
+                        echoed_envelope,
+                    ),
                 )
 
             async def _approve(locked: Any, verb: str) -> dict[str, Any]:

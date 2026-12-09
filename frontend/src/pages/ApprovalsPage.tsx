@@ -151,6 +151,11 @@ const APPROVAL_LANE_PILL_BASE = [
   "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
 ].join(" ");
 
+/** The envelope digest to echo: set only when the dossier rendered the card's terms. */
+function renderedEnvelopeDigest(card: OwnerDeliveryCard | null | undefined): string | undefined {
+  return card?.envelope?.length && card.envelope_digest ? card.envelope_digest : undefined;
+}
+
 function approvalLaneHref(lane: ApprovalLane, actionId?: string): string {
   const path = actionId ? `/approvals/${actionId}` : "/approvals";
   return lane === "stalled" ? `${path}?state=stalled` : path;
@@ -655,6 +660,8 @@ function Dossier({
     entityMerge?: boolean,
     /** False for an always_per_event tool: no standing rule, so no "always allow". */
     ruleEligible?: boolean,
+    /** The envelope digest of terms this dossier rendered; none when it rendered none. */
+    shownEnvelope?: string,
   ) => void;
   onCallShown: (view: ViewedApproval | null) => void;
   onDeny: (reason?: string, ownerDelivery?: OwnerDeliveryCard | null) => void;
@@ -721,6 +728,7 @@ function Dossier({
           id: actionId,
           displayed_call: { ...shownApprovableCall },
           owner_delivery: shownDetail.owner_delivery,
+          shown_envelope: renderedEnvelopeDigest(shownDetail.owner_delivery),
           external_proposal: !!shownDetail.external_proposal_review,
           entity_merge: !!mergeReview,
           rule_eligible: shownDetail.rule_eligible,
@@ -869,6 +877,7 @@ function Dossier({
                           !!externalReview,
                           false,
                           detail.rule_eligible,
+                          renderedEnvelopeDigest(detail.owner_delivery),
                         );
                     }}
                     disabled={approvePending || detail.id !== actionId || !approvable}
@@ -1171,6 +1180,23 @@ function Dossier({
             </dl>
           </section>
         )}
+
+        {/* Timer-wait terms this approval is bound to: server-built text, rendered as given. */}
+        {detail.owner_delivery?.envelope?.length ? (
+          <section
+            data-testid="dossier-timer-envelope"
+            className="border-t border-border pt-4"
+          >
+            <div className="text-[10px] font-mono uppercase tracking-widest text-muted-foreground mb-2">
+              Follow-up this approval allows
+            </div>
+            <ul className="text-sm text-foreground space-y-1">
+              {detail.owner_delivery.envelope.map((line, index) => (
+                <li key={`${index}:${line}`}>{line}</li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
 
         {/* Why — serif paragraph, max-width 50ch */}
         <div className="border-t border-border pt-4">
@@ -2294,6 +2320,7 @@ export default function ApprovalsPage() {
             owner_delivery: shownCall.owner_delivery,
             external_proposal: shownCall.external_proposal,
             rule_eligible: shownCall.rule_eligible,
+            shown_envelope: shownCall.shown_envelope,
           };
           scheduleDecision(id, "approve", () => approve(view));
         },
@@ -2564,7 +2591,7 @@ export default function ApprovalsPage() {
             reviewSource={reviewSource}
             allowAbandon={activeLane !== "stalled"}
             allowPendingDecisionControls={activeLane !== "stalled"}
-            onApprove={(displayed_call, owner_delivery, external_proposal, entity_merge, rule_eligible) => approve({ id: dossierSelected, displayed_call, owner_delivery, external_proposal, entity_merge, rule_eligible })}
+            onApprove={(displayed_call, owner_delivery, external_proposal, entity_merge, rule_eligible, shown_envelope) => approve({ id: dossierSelected, displayed_call, owner_delivery, external_proposal, entity_merge, rule_eligible, shown_envelope })}
             onCallShown={setShownCall}
             onDeny={(reason, owner_delivery) => denyMut.mutate({ id: dossierSelected, reason, owner_delivery })}
             onDefer={(hours) => deferMut.mutate({ id: dossierSelected, hours })}
